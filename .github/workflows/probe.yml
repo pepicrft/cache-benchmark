@@ -1,0 +1,34 @@
+name: Benchmark environment probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  environment:
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record available environment
+        run: |
+          uname -a
+          sw_vers
+          xcodebuild -version
+          ls -d /Applications/Xcode*.app
+          sysctl -n hw.ncpu hw.memsize
+      - name: Check Warmbuild integration
+        id: warmbuild
+        uses: warmbuild/action@84454c083c0d21f5a8e8132f73464ad936228146
+        with:
+          packages: 'false'
+          report: 'false'
+          typecheck: 'false'
+          build: environment-probe
+      - name: Require an enabled cache
+        env:
+          ENABLED: ${{ steps.warmbuild.outputs.enabled }}
+        run: |
+          test "$ENABLED" = true
+          test -s "$XCODE_XCCONFIG_FILE"
+          cat "$XCODE_XCCONFIG_FILE"
