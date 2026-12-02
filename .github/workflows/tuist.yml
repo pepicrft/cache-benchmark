@@ -1,0 +1,23 @@
+name: Tuist cache benchmark
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  seed:
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: seed
+  restore:
+    needs: seed
+    strategy:
+      max-parallel: 1
+      matrix:
+        round: [1, 2, 3]
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: restore-${{ matrix.round }}

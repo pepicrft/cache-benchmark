@@ -1,0 +1,109 @@
+name: One fresh-runner Tuist cache build
+on:
+  workflow_call:
+    inputs:
+      phase:
+        type: string
+        required: true
+    secrets:
+      TUIST_TOKEN:
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    env:
+      BENCH_SALT: ${{ github.run_id }}
+      SOURCE: ${{ github.workspace }}/src
+      TUIST_CAS_ACCOUNT: cache-benchmark
+      TUIST_CAS_PROJECT: cache-benchmark
+    steps:
+      - name: Set isolated paths
+        run: |
+          echo "DERIVED_DATA=$RUNNER_TEMP/benchmark-dd" >> "$GITHUB_ENV"
+          echo "PACKAGES=$RUNNER_TEMP/benchmark-packages" >> "$GITHUB_ENV"
+          echo "BENCH_OUT=$RUNNER_TEMP/results" >> "$GITHUB_ENV"
+          echo "TUIST_CAS_LOG=$RUNNER_TEMP/results/cas.log" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          path: harness
+      - uses: actions/checkout@v5
+        with:
+          repository: duongductrong/Snapzy
+          ref: 7c7f41c52aa6521b5f44a18e3f70db1ebe3a7c90
+          path: src
+          submodules: recursive
+          persist-credentials: false
+      - name: Record environment and prepare dependencies outside timing
+        working-directory: src
+        run: |
+          mkdir -p "$BENCH_OUT"
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version | tee "$BENCH_OUT/xcode.txt"
+          grep -Fx 'Xcode 27.2' "$BENCH_OUT/xcode.txt"
+          { uname -a; sw_vers; sysctl -n hw.ncpu hw.memsize; uptime; git rev-parse HEAD; } > "$BENCH_OUT/environment.txt"
+          xcodebuild -resolvePackageDependencies -project Snapzy.xcodeproj -scheme Snapzy -clonedSourcePackagesDirPath "$PACKAGES" > "$BENCH_OUT/resolve.log" 2>&1
+          git status --porcelain > "$BENCH_OUT/source-status.txt"
+          find . -name Package.resolved -exec shasum -a 256 {} \; > "$BENCH_OUT/package-pins.txt"
+          printf 'project = "cache-benchmark/cache-benchmark"\n' > tuist.toml
+          curl --fail --silent --show-error --location https://github.com/tuist/tuist/releases/download/4.218.2/tuist.zip -o "$RUNNER_TEMP/tuist.zip"
+          echo "3d1c06e7e5a393b73926702b6b6745c5b73adc8d41dd4efe1926e6a03cbd3332  $RUNNER_TEMP/tuist.zip" | shasum -a 256 --check
+          unzip -q "$RUNNER_TEMP/tuist.zip" -d "$RUNNER_TEMP/tuist-cli"
+          echo "$RUNNER_TEMP/tuist-cli" >> "$GITHUB_PATH"
+          start=$SECONDS
+          until sysctl -n vm.loadavg | awk '{ exit !($2 < 4) }'; do
+            [ $((SECONDS - start)) -lt 600 ] || break
+            sleep 5
+          done
+          uptime >> "$BENCH_OUT/environment.txt"
+          python3 -c 'import time; print(time.time())' > "$BENCH_OUT/cache-setup-start.txt"
+      - name: Set up Tuist compilation cache
+        id: cache
+        working-directory: src
+        env:
+          TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+        run: |
+          tuist version | tee "$BENCH_OUT/tuist-version.txt"
+          tuist setup cache > "$BENCH_OUT/setup.log" 2>&1
+          test -S "$HOME/.local/state/tuist/cas-proxy.sock"
+          test -s "$HOME/.local/state/tuist/libtuist_cas_plugin.dylib"
+          cp "$GITHUB_WORKSPACE/harness/tuist.xcconfig" "$BENCH_OUT/cache.xcconfig"
+          echo "COMPILATION_CACHE_CAS_PATH = $RUNNER_TEMP/benchmark-cas" >> "$BENCH_OUT/cache.xcconfig"
+          echo "XCODE_XCCONFIG_FILE=$BENCH_OUT/cache.xcconfig" >> "$GITHUB_ENV"
+          python3 -c 'import json,os,pathlib,time; p=pathlib.Path(os.environ["BENCH_OUT"]); (p/"cache-setup.json").write_text(json.dumps({"seconds":time.time()-float((p/"cache-setup-start.txt").read_text())}))'
+      - name: Build with empty DerivedData and client disk caches
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          test ! -d "$DERIVED_DATA"
+          test ! -d "$RUNNER_TEMP/benchmark-cas"
+          python3 harness/build.py "$PHASE"
+      - name: Drain uploads and retain diagnostics
+        if: always() && steps.cache.outcome == 'success'
+        working-directory: src
+        env:
+          TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+        run: |
+          proxy=$(find "$RUNNER_TEMP/tuist-cli" -type f -name tuist-cas-proxy -print -quit)
+          test -n "$proxy"
+          find "$RUNNER_TEMP/benchmark-cas" -type d -name tuist-spool > "$BENCH_OUT/spools.txt"
+          while IFS= read -r spool; do
+            env -u TUIST_CAS_REMOTE_GRPC_URL "$proxy" --drain "$(dirname "$spool")" --timeout-ms 120000 >> "$BENCH_OUT/drain.log" 2>&1
+          done < "$BENCH_OUT/spools.txt"
+          tuist teardown cache > "$BENCH_OUT/teardown.log" 2>&1
+      - name: Baseline on the same runner
+        if: inputs.phase != 'seed'
+        env:
+          XCODE_XCCONFIG_FILE: ''
+          PHASE: baseline-${{ inputs.phase }}
+        run: |
+          rm -rf "$DERIVED_DATA"
+          python3 harness/build.py "$PHASE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tuist-${{ inputs.phase }}
+          path: ${{ env.BENCH_OUT }}
+          retention-days: 14
