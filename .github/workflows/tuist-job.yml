@@ -138,6 +138,13 @@ jobs:
             env -u TUIST_CAS_REMOTE_GRPC_URL "$proxy" --drain "$(dirname "$spool")" --timeout-ms 120000 >> "$BENCH_OUT/drain.log" 2>&1
           done < "$BENCH_OUT/spools.txt"
           tuist teardown cache > "$BENCH_OUT/teardown.log" 2>&1
+      - name: Publish cached-build results before the baseline
+        uses: actions/upload-artifact@v4
+        if: always() && inputs.diagnostic != ''
+        with:
+          name: tuist-${{ inputs.phase }}-cached
+          path: ${{ env.BENCH_OUT }}
+          retention-days: 14
       - name: Baseline on the same runner
         if: inputs.baseline && inputs.phase != 'seed'
         env:
