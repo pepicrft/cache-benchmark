@@ -1,5 +1,5 @@
 diff --git a/cas-plugin/src/lib.rs b/cas-plugin/src/lib.rs
-index 7752f347d3..1ef5a4ca7f 100644
+index 7752f347d3..efc85156ec 100644
 --- a/cas-plugin/src/lib.rs
 +++ b/cas-plugin/src/lib.rs
 @@ -37,7 +37,7 @@ pub mod upstream;
@@ -11,12 +11,17 @@ index 7752f347d3..1ef5a4ca7f 100644
  
  use proxy_proto::{ProxyClient, Resolution};
  use reapi::OpStats;
-@@ -447,6 +447,62 @@ struct CasState {
+@@ -447,6 +447,67 @@ struct CasState {
      stats_mat_store: OpStats,
      stats_mat_store_bytes: AtomicU64,
      stats_local_put_ms: AtomicU64,
-+    queries: Mutex<usize>,
-+    queries_done: Condvar,
++    queries: Arc<QueryTracker>,
++}
++
++#[derive(Default)]
++struct QueryTracker {
++    pending: Mutex<usize>,
++    done: Condvar,
 +}
 +
 +type QueryJob = Box<dyn FnOnce() + Send>;
@@ -63,18 +68,18 @@ index 7752f347d3..1ef5a4ca7f 100644
 +    }
 +}
 +
-+struct QueryCompletion<'a>(&'a CasState);
++struct QueryCompletion(Arc<QueryTracker>);
 +
-+impl Drop for QueryCompletion<'_> {
++impl Drop for QueryCompletion {
 +    fn drop(&mut self) {
-+        let mut queries = self.0.queries.lock().unwrap();
++        let mut queries = self.0.pending.lock().unwrap();
 +        *queries -= 1;
-+        self.0.queries_done.notify_all();
++        self.0.done.notify_all();
 +    }
  }
  
  /// Process CPU (user+system) in milliseconds, for attributing wall-time gaps
-@@ -689,7 +745,7 @@ pub unsafe extern "C" fn llcas_cas_create(
+@@ -689,7 +750,7 @@ pub unsafe extern "C" fn llcas_cas_create(
      if let (Some(store), Some(instance)) = (&store_key, &declared_instance) {
          declare_instance(store, instance);
      }
@@ -83,16 +88,15 @@ index 7752f347d3..1ef5a4ca7f 100644
          up,
          cas: upstream_cas,
          proxy,
-@@ -716,6 +772,8 @@ pub unsafe extern "C" fn llcas_cas_create(
+@@ -716,6 +777,7 @@ pub unsafe extern "C" fn llcas_cas_create(
          stats_mat_store: OpStats::default(),
          stats_mat_store_bytes: AtomicU64::new(0),
          stats_local_put_ms: AtomicU64::new(0),
-+        queries: Mutex::new(0),
-+        queries_done: Condvar::new(),
++        queries: Arc::new(QueryTracker::default()),
      }));
      state_ptr as llcas_cas_t
  }
-@@ -762,19 +820,22 @@ pub unsafe extern "C" fn llcas_cas_dispose(cas: llcas_cas_t) {
+@@ -762,19 +824,22 @@ pub unsafe extern "C" fn llcas_cas_dispose(cas: llcas_cas_t) {
      if cas.is_null() {
          return;
      }
@@ -113,9 +117,9 @@ index 7752f347d3..1ef5a4ca7f 100644
 +    // callback can deadlock on itself or on callbacks queued behind it. Each
 +    // outstanding query retains an Arc, so native disposal is deferred safely.
 +    if !IN_QUERY_CALLBACK.get() {
-+        let mut queries = state.queries.lock().unwrap();
++        let mut queries = state.queries.pending.lock().unwrap();
 +        while *queries != 0 {
-+            queries = state.queries_done.wait(queries).unwrap();
++            queries = state.queries.done.wait(queries).unwrap();
 +        }
 +    }
 +}
@@ -127,7 +131,7 @@ index 7752f347d3..1ef5a4ca7f 100644
          // A summary only: most compiler processes exit without disposing (see the
          // PublishRecord note above), so the per-event lines are the real signal.
          // This does cover the build system's own instance, which issues the gets.
-@@ -810,9 +871,8 @@ pub unsafe extern "C" fn llcas_cas_dispose(cas: llcas_cas_t) {
+@@ -810,9 +875,8 @@ pub unsafe extern "C" fn llcas_cas_dispose(cas: llcas_cas_t) {
                  state.stats_local_put_ms.load(Ordering::Relaxed),
              ));
          }
@@ -138,7 +142,7 @@ index 7752f347d3..1ef5a4ca7f 100644
  }
  
  
-@@ -1332,6 +1392,17 @@ unsafe fn actioncache_get_impl(
+@@ -1332,6 +1396,17 @@ unsafe fn actioncache_get_impl(
          return LLCAS_LOOKUP_RESULT_NOTFOUND;
      }
  
@@ -156,7 +160,7 @@ index 7752f347d3..1ef5a4ca7f 100644
      let _demand_guard = DemandWaitGuard { state, started: std::time::Instant::now() };
      let client = &state.proxy;
      let cas_path = state
-@@ -1589,21 +1660,65 @@ pub unsafe extern "C" fn llcas_actioncache_get_for_digest_async(
+@@ -1589,21 +1664,69 @@ pub unsafe extern "C" fn llcas_actioncache_get_for_digest_async(
  ) {
      let state = cas_state(cas);
      let key_bytes = std::slice::from_raw_parts(key.data, key.size).to_vec();
@@ -183,14 +187,18 @@ index 7752f347d3..1ef5a4ca7f 100644
      });
 +    if globally && result == LLCAS_LOOKUP_RESULT_NOTFOUND {
 +        // Copy borrowed inputs and retain the native store through the callback.
-+        *state.queries.lock().unwrap() += 1;
++        *state.queries.pending.lock().unwrap() += 1;
++        let queries = Arc::clone(&state.queries);
 +        let state_ptr = state as *const CasState as usize;
 +        Arc::increment_strong_count(state_ptr as *const CasState);
 +        let ctx = ctx_cb as usize;
 +        let cancelled_job = Arc::clone(&cancelled);
 +        let job: QueryJob = Box::new(move || {
++            // Drop the native-store owner BEFORE waking an ordinary disposer.
++            // The independent tracker outlives the store even when a callback
++            // has already released the handle's original ownership.
++            let _completion = QueryCompletion(queries);
 +            let state = Arc::from_raw(state_ptr as *const CasState);
-+            let _completion = QueryCompletion(&state);
 +            let mut value = llcas_objectid_t { opaque: 0 };
 +            let mut error = std::ptr::null_mut();
 +            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -264,10 +272,10 @@ index 76c7d5508b..e2c75be81b 100644
  }
  
 diff --git a/cas-plugin/tests/unbacked_local_hit.rs b/cas-plugin/tests/unbacked_local_hit.rs
-index 01095f3da4..af9cf3b723 100644
+index 01095f3da4..87c7256449 100644
 --- a/cas-plugin/tests/unbacked_local_hit.rs
 +++ b/cas-plugin/tests/unbacked_local_hit.rs
-@@ -35,6 +35,144 @@ use tuist_cas_plugin::upstream_path;
+@@ -35,6 +35,148 @@ use tuist_cas_plugin::upstream_path;
  
  // --- The behaviour under test --------------------------------------------------
  
@@ -312,6 +320,9 @@ index 01095f3da4..af9cf3b723 100644
 +    let Some(env) = Fixture::new("query-pressure") else { return };
 +    let value = env.cas.store_object(b"a complete remote result");
 +    env.proxy.answer_resolve_with_hit(&env.cas.digest_of(value));
++    let store_lock = std::fs::OpenOptions::new().read(true).write(true)
++        .open(env._store.path().join("lock")).unwrap();
++    assert!(store_lock.try_lock().is_err(), "the native handle must hold the store open");
 +    let (release, gate) = std::sync::mpsc::channel();
 +    *env.proxy.resolve_gate.lock().unwrap() = Some(gate);
 +    type Reply = (usize, llcas_lookup_result_t);
@@ -361,6 +372,7 @@ index 01095f3da4..af9cf3b723 100644
 +    assert!(early.iter().all(|(_, result)| *result == LLCAS_LOOKUP_RESULT_NOTFOUND));
 +    release.send(()).unwrap();
 +    drop(env.cas);
++    store_lock.try_lock().expect("ordinary disposal must close the native store before returning");
 +    let mut replies = early;
 +    replies.extend(receiver.try_iter());
 +    assert_eq!(replies.len(), 280, "all callbacks must finish before disposal returns");
@@ -412,7 +424,7 @@ index 01095f3da4..af9cf3b723 100644
  #[test]
  fn a_ci_put_returns_with_its_upload_still_spooled() {
      const CHILD: &str = "TUIST_BACKGROUND_UPLOAD_TEST";
-@@ -207,28 +345,41 @@ fn a_remote_hit_whose_blobs_are_gone_is_a_compiler_miss() {
+@@ -207,28 +349,41 @@ fn a_remote_hit_whose_blobs_are_gone_is_a_compiler_miss() {
  
  #[test]
  fn a_global_query_materializes_before_advertising_a_hit() {
@@ -472,7 +484,7 @@ index 01095f3da4..af9cf3b723 100644
  }
  
  #[test]
-@@ -884,6 +1035,27 @@ impl PluginCas {
+@@ -884,6 +1039,27 @@ impl PluginCas {
          self.get(key, true)
      }
  
@@ -500,7 +512,7 @@ index 01095f3da4..af9cf3b723 100644
      fn get(&self, key: &[u8], globally: bool) -> (llcas_lookup_result_t, llcas_objectid_t) {
          unsafe {
              let mut value = llcas_objectid_t { opaque: 0 };
-@@ -1022,6 +1194,7 @@ struct FakeProxy {
+@@ -1022,6 +1198,7 @@ struct FakeProxy {
      socket: PathBuf,
      seen: Arc<Mutex<Vec<(u8, Vec<u8>)>>>,
      resolve_answer: Arc<Mutex<Option<Vec<u8>>>>,
@@ -508,7 +520,7 @@ index 01095f3da4..af9cf3b723 100644
      materialize: MaterializeOnRequest,
      supports_preparation: Arc<AtomicBool>,
      stopping: Arc<AtomicBool>,
-@@ -1032,16 +1205,17 @@ impl FakeProxy {
+@@ -1032,16 +1209,17 @@ impl FakeProxy {
          let listener = UnixListener::bind(socket).expect("bind fake proxy socket");
          let seen: Arc<Mutex<Vec<(u8, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
          let resolve_answer: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
@@ -528,7 +540,7 @@ index 01095f3da4..af9cf3b723 100644
              for stream in listener.incoming() {
                  if stopping.load(Ordering::SeqCst) {
                      return;
-@@ -1049,6 +1223,11 @@ impl FakeProxy {
+@@ -1049,6 +1227,11 @@ impl FakeProxy {
                  let Ok(mut stream) = stream else { return };
                  let Ok(request) = read_request(&mut stream) else { continue };
                  seen.lock().unwrap().push((request.op, request.payload.clone()));
@@ -540,7 +552,7 @@ index 01095f3da4..af9cf3b723 100644
                  let (status, body) = match request.op {
                      OP_RESOLVE => match resolve_answer.lock().unwrap().clone() {
                          Some(value) => (STATUS_HIT, value),
-@@ -1072,7 +1251,7 @@ impl FakeProxy {
+@@ -1072,7 +1255,7 @@ impl FakeProxy {
              }
          });
  
