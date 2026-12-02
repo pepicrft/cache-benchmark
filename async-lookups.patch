@@ -1,5 +1,5 @@
 diff --git a/cas-plugin/src/lib.rs b/cas-plugin/src/lib.rs
-index 7752f347d3..efc85156ec 100644
+index 7752f347d3..2c3e22844f 100644
 --- a/cas-plugin/src/lib.rs
 +++ b/cas-plugin/src/lib.rs
 @@ -37,7 +37,7 @@ pub mod upstream;
@@ -160,7 +160,7 @@ index 7752f347d3..efc85156ec 100644
      let _demand_guard = DemandWaitGuard { state, started: std::time::Instant::now() };
      let client = &state.proxy;
      let cas_path = state
-@@ -1589,21 +1664,69 @@ pub unsafe extern "C" fn llcas_actioncache_get_for_digest_async(
+@@ -1589,21 +1664,72 @@ pub unsafe extern "C" fn llcas_actioncache_get_for_digest_async(
  ) {
      let state = cas_state(cas);
      let key_bytes = std::slice::from_raw_parts(key.data, key.size).to_vec();
@@ -203,6 +203,7 @@ index 7752f347d3..efc85156ec 100644
 +            let mut error = std::ptr::null_mut();
 +            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                if cancelled.load(Ordering::Relaxed) {
++                    log_line("async query cancelled before remote lookup");
 +                    LLCAS_LOOKUP_RESULT_NOTFOUND
 +                } else {
 +                    actioncache_get_remote(&state, &key_bytes, true, &mut value, &mut error)
@@ -215,6 +216,7 @@ index 7752f347d3..efc85156ec 100644
 +            // Cancellation may arrive while a bounded proxy request is active.
 +            // Complete exactly once, but do not advertise its result as a hit.
 +            let result = if cancelled.load(Ordering::Relaxed) {
++                log_line("async query cancelled before completion");
 +                llcas_string_dispose(error);
 +                error = std::ptr::null_mut();
 +                value = llcas_objectid_t { opaque: 0 };
@@ -228,6 +230,7 @@ index 7752f347d3..efc85156ec 100644
 +        if let Err(job) = dispatch_query(job) {
 +            // Saturation (or failure to start any workers) must not block the
 +            // caller or drop its callback. A cache miss can safely recompile.
++            log_line("async query dispatch refused; completing as a miss");
 +            cancelled_job.store(true, Ordering::Relaxed);
 +            job();
 +        }

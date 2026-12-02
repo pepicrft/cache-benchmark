@@ -1,6 +1,12 @@
 name: Tuist matched asynchronous lookup repeats
 on:
   workflow_dispatch:
+    inputs:
+      order:
+        description: Run both orders, or one order for diagnosis
+        type: choice
+        default: both
+        options: [both, ABBA, BAAB]
 permissions:
   contents: read
 jobs:
@@ -11,7 +17,7 @@ jobs:
       max-parallel: 1
       fail-fast: false
       matrix:
-        order: [ABBA, BAAB]
+        order: ${{ fromJSON(inputs.order == 'ABBA' && '["ABBA"]' || inputs.order == 'BAAB' && '["BAAB"]' || '["ABBA", "BAAB"]') }}
     env:
       BENCH_SALT: '46847605688'
       TUIST_CAS_ACCOUNT: cache-benchmark
