@@ -1,5 +1,5 @@
 diff --git a/cas-plugin/src/lib.rs b/cas-plugin/src/lib.rs
-index 7752f347d3..2c3e22844f 100644
+index 7752f347d3..442f6e943b 100644
 --- a/cas-plugin/src/lib.rs
 +++ b/cas-plugin/src/lib.rs
 @@ -37,7 +37,7 @@ pub mod upstream;
@@ -160,7 +160,7 @@ index 7752f347d3..2c3e22844f 100644
      let _demand_guard = DemandWaitGuard { state, started: std::time::Instant::now() };
      let client = &state.proxy;
      let cas_path = state
-@@ -1589,21 +1664,72 @@ pub unsafe extern "C" fn llcas_actioncache_get_for_digest_async(
+@@ -1589,21 +1664,71 @@ pub unsafe extern "C" fn llcas_actioncache_get_for_digest_async(
  ) {
      let state = cas_state(cas);
      let key_bytes = std::slice::from_raw_parts(key.data, key.size).to_vec();
@@ -192,7 +192,6 @@ index 7752f347d3..2c3e22844f 100644
 +        let state_ptr = state as *const CasState as usize;
 +        Arc::increment_strong_count(state_ptr as *const CasState);
 +        let ctx = ctx_cb as usize;
-+        let cancelled_job = Arc::clone(&cancelled);
 +        let job: QueryJob = Box::new(move || {
 +            // Drop the native-store owner BEFORE waking an ordinary disposer.
 +            // The independent tracker outlives the store even when a callback
@@ -228,10 +227,10 @@ index 7752f347d3..2c3e22844f 100644
 +            callback(ctx as *mut c_void, result, value, error);
 +        });
 +        if let Err(job) = dispatch_query(job) {
-+            // Saturation (or failure to start any workers) must not block the
-+            // caller or drop its callback. A cache miss can safely recompile.
-+            log_line("async query dispatch refused; completing as a miss");
-+            cancelled_job.store(true, Ordering::Relaxed);
++            // Preserve hits under bursts without growing the queue or spawning
++            // unbounded workers. The ABI permits synchronous completion; this
++            // exceptional path pays the bounded lookup on the caller instead.
++            log_line("async query dispatch refused; running on caller");
 +            job();
 +        }
 +        return;
@@ -275,10 +274,10 @@ index 76c7d5508b..e2c75be81b 100644
  }
  
 diff --git a/cas-plugin/tests/unbacked_local_hit.rs b/cas-plugin/tests/unbacked_local_hit.rs
-index 01095f3da4..87c7256449 100644
+index 01095f3da4..8c7454d872 100644
 --- a/cas-plugin/tests/unbacked_local_hit.rs
 +++ b/cas-plugin/tests/unbacked_local_hit.rs
-@@ -35,6 +35,148 @@ use tuist_cas_plugin::upstream_path;
+@@ -35,6 +35,172 @@ use tuist_cas_plugin::upstream_path;
  
  // --- The behaviour under test --------------------------------------------------
  
@@ -319,8 +318,9 @@ index 01095f3da4..87c7256449 100644
 +}
 +
 +#[test]
-+fn saturated_and_cancelled_global_queries_complete_once_without_blocking_submission() {
++fn saturated_global_queries_preserve_hits_and_cancellation() {
 +    let Some(env) = Fixture::new("query-pressure") else { return };
++    let log = env.capture_log();
 +    let value = env.cas.store_object(b"a complete remote result");
 +    env.proxy.answer_resolve_with_hit(&env.cas.digest_of(value));
 +    let store_lock = std::fs::OpenOptions::new().read(true).write(true)
@@ -336,29 +336,42 @@ index 01095f3da4..87c7256449 100644
 +        context.1.send((context.0, result)).unwrap();
 +    }
 +    let (sender, receiver) = std::sync::mpsc::channel::<Reply>();
-+    let mut keys = Vec::new();
-+    let mut tokens = Vec::new();
-+    for index in 0_usize..280 {
-+        let key = env.cas.key_digest(format!("query-pressure-{index}").as_bytes());
-+        let mut token = ptr::null_mut();
-+        unsafe {
-+            tuist_cas_plugin::llcas_actioncache_get_for_digest_async(
-+                env.cas.raw,
-+                llcas_digest_t { data: key.as_ptr(), size: key.len() },
-+                true,
-+                Box::into_raw(Box::new((index, sender.clone()))) as *mut c_void,
-+                callback,
-+                &mut token,
-+            );
++    let keys: Vec<_> = (0_usize..280)
++        .map(|index| env.cas.key_digest(format!("query-pressure-{index}").as_bytes())).collect();
++    let submitted_keys = keys.clone();
++    let raw = env.cas.raw as usize;
++    let (submitted, submissions) = std::sync::mpsc::channel();
++    let (continue_submitting, first_resolved) = std::sync::mpsc::channel();
++    let submitter = std::thread::spawn(move || {
++        for (index, key) in submitted_keys.iter().enumerate() {
++            let mut token = ptr::null_mut();
++            unsafe {
++                tuist_cas_plugin::llcas_actioncache_get_for_digest_async(
++                    raw as llcas_cas_t,
++                    llcas_digest_t { data: key.as_ptr(), size: key.len() },
++                    true,
++                    Box::into_raw(Box::new((index, sender.clone()))) as *mut c_void,
++                    callback,
++                    &mut token,
++                );
++            }
++            submitted.send((index, token as usize)).unwrap();
++            if index == 0 {
++                first_resolved.recv().unwrap();
++            }
 +        }
-+        keys.push(key);
-+        tokens.push(token);
++    });
++    let mut tokens = Vec::new();
++    for _ in 0..201 {
++        let (index, token) = submissions.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
++        tokens.push(token as llcas_cancellable_t);
 +        if index == 0 {
 +            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
 +            while env.proxy.resolves_for(&keys[0]) == 0 {
 +                assert!(std::time::Instant::now() < deadline, "first query must reach the proxy");
 +                std::thread::sleep(std::time::Duration::from_millis(1));
 +            }
++            continue_submitting.send(()).unwrap();
 +        }
 +    }
 +    // One cancellation in flight, one still queued. Tokens may be disposed
@@ -370,21 +383,31 @@ index 01095f3da4..87c7256449 100644
 +            tuist_cas_plugin::llcas_cancellable_dispose(token);
 +        }
 +    }
-+    let early: Vec<_> = receiver.try_iter().collect();
-+    assert!(!early.is_empty(), "saturation must complete as a miss before the blocked proxy replies");
-+    assert!(early.iter().all(|(_, result)| *result == LLCAS_LOOKUP_RESULT_NOTFOUND));
++    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
++    while log.lines_containing("async query dispatch refused") == 0 {
++        assert!(std::time::Instant::now() < deadline, "exercise a saturated submission");
++        std::thread::sleep(std::time::Duration::from_millis(1));
++    }
 +    release.send(()).unwrap();
++    submitter.join().unwrap();
++    for (_, token) in submissions {
++        unsafe { tuist_cas_plugin::llcas_cancellable_dispose(token as llcas_cancellable_t); }
++    }
 +    drop(env.cas);
 +    store_lock.try_lock().expect("ordinary disposal must close the native store before returning");
-+    let mut replies = early;
-+    replies.extend(receiver.try_iter());
++    let replies: Vec<_> = receiver.try_iter().collect();
 +    assert_eq!(replies.len(), 280, "all callbacks must finish before disposal returns");
 +    let by_index: std::collections::HashMap<_, _> = replies.into_iter().collect();
 +    assert_eq!(by_index.len(), 280, "each callback must fire once");
 +    assert_eq!(by_index[&0], LLCAS_LOOKUP_RESULT_NOTFOUND);
 +    assert_eq!(by_index[&200], LLCAS_LOOKUP_RESULT_NOTFOUND);
 +    assert_eq!(env.proxy.resolves_for(&keys[200]), 0, "a cancelled queued query must not reach the proxy");
-+    assert!(by_index.values().any(|result| *result == LLCAS_LOOKUP_RESULT_SUCCESS));
++    for index in 0..280 {
++        if index != 0 && index != 200 {
++            assert_eq!(by_index[&index], LLCAS_LOOKUP_RESULT_SUCCESS,
++                       "queue pressure must not turn a valid hit into a miss (query {index})");
++        }
++    }
 +}
 +
 +#[test]
@@ -427,7 +450,7 @@ index 01095f3da4..87c7256449 100644
  #[test]
  fn a_ci_put_returns_with_its_upload_still_spooled() {
      const CHILD: &str = "TUIST_BACKGROUND_UPLOAD_TEST";
-@@ -207,28 +349,41 @@ fn a_remote_hit_whose_blobs_are_gone_is_a_compiler_miss() {
+@@ -207,28 +373,41 @@ fn a_remote_hit_whose_blobs_are_gone_is_a_compiler_miss() {
  
  #[test]
  fn a_global_query_materializes_before_advertising_a_hit() {
@@ -487,7 +510,7 @@ index 01095f3da4..87c7256449 100644
  }
  
  #[test]
-@@ -884,6 +1039,27 @@ impl PluginCas {
+@@ -884,6 +1063,27 @@ impl PluginCas {
          self.get(key, true)
      }
  
@@ -515,7 +538,7 @@ index 01095f3da4..87c7256449 100644
      fn get(&self, key: &[u8], globally: bool) -> (llcas_lookup_result_t, llcas_objectid_t) {
          unsafe {
              let mut value = llcas_objectid_t { opaque: 0 };
-@@ -1022,6 +1198,7 @@ struct FakeProxy {
+@@ -1022,6 +1222,7 @@ struct FakeProxy {
      socket: PathBuf,
      seen: Arc<Mutex<Vec<(u8, Vec<u8>)>>>,
      resolve_answer: Arc<Mutex<Option<Vec<u8>>>>,
@@ -523,7 +546,7 @@ index 01095f3da4..87c7256449 100644
      materialize: MaterializeOnRequest,
      supports_preparation: Arc<AtomicBool>,
      stopping: Arc<AtomicBool>,
-@@ -1032,16 +1209,17 @@ impl FakeProxy {
+@@ -1032,16 +1233,17 @@ impl FakeProxy {
          let listener = UnixListener::bind(socket).expect("bind fake proxy socket");
          let seen: Arc<Mutex<Vec<(u8, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
          let resolve_answer: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
@@ -543,7 +566,7 @@ index 01095f3da4..87c7256449 100644
              for stream in listener.incoming() {
                  if stopping.load(Ordering::SeqCst) {
                      return;
-@@ -1049,6 +1227,11 @@ impl FakeProxy {
+@@ -1049,6 +1251,11 @@ impl FakeProxy {
                  let Ok(mut stream) = stream else { return };
                  let Ok(request) = read_request(&mut stream) else { continue };
                  seen.lock().unwrap().push((request.op, request.payload.clone()));
@@ -555,7 +578,7 @@ index 01095f3da4..87c7256449 100644
                  let (status, body) = match request.op {
                      OP_RESOLVE => match resolve_answer.lock().unwrap().clone() {
                          Some(value) => (STATUS_HIT, value),
-@@ -1072,7 +1255,7 @@ impl FakeProxy {
+@@ -1072,7 +1279,7 @@ impl FakeProxy {
              }
          });
  
