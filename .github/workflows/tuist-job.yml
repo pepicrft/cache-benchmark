@@ -14,6 +14,9 @@ on:
       baseline:
         type: boolean
         default: true
+      measure_drain:
+        type: boolean
+        default: false
     secrets:
       TUIST_TOKEN:
         required: true
@@ -117,10 +120,15 @@ jobs:
           if [[ "$DIAGNOSTIC_MODE" = *-read ]]; then
             echo 'TUIST_CAS_UPLOAD=false' >> "$GITHUB_ENV"
           fi
+          if [[ "$DIAGNOSTIC_MODE" = full-background ]]; then
+            echo "TUIST_CAS_DRAINED_STORE=$RUNNER_TEMP/benchmark-cas" >> "$GITHUB_ENV"
+          fi
           printf '%s\n' "$DIAGNOSTIC_MODE" > "$BENCH_OUT/diagnostic-mode.txt"
       - name: Build with empty DerivedData and client disk caches
         env:
           PHASE: ${{ inputs.phase }}
+          BENCH_MEASURE_DRAIN: ${{ inputs.measure_drain }}
+          TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
         run: |
           test ! -d "$DERIVED_DATA"
           test ! -d "$RUNNER_TEMP/benchmark-cas"

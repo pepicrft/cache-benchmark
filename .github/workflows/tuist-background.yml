@@ -1,0 +1,25 @@
+name: Tuist background upload comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  restore:
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - { round: 1, mode: full-background }
+          - { round: 1, mode: full-write }
+          - { round: 2, mode: full-write }
+          - { round: 2, mode: full-background }
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: background-${{ matrix.mode }}-${{ matrix.round }}
+      diagnostic: ${{ matrix.mode }}
+      salt: '46847605688'
+      baseline: false
+      measure_drain: true

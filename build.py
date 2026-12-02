@@ -25,16 +25,39 @@ start = time.perf_counter()
 with (out / f'{phase}.log').open('w') as log:
     result = subprocess.run(command, cwd=os.environ['SOURCE'], stdout=log, stderr=subprocess.STDOUT)
 seconds = time.perf_counter() - start
+drain_record = {}
+if os.environ.get('BENCH_MEASURE_DRAIN') == 'true':
+    drain_start = time.perf_counter()
+    proxy = next((Path(os.environ['RUNNER_TEMP']) / 'tuist-cli').rglob('tuist-cas-proxy'))
+    spools = sorted((Path(os.environ['RUNNER_TEMP']) / 'benchmark-cas').rglob('tuist-spool'))
+    if not spools:
+        raise RuntimeError('No publication spool found; cannot verify drain')
+    drain_exit = 0
+    with (out / 'timed-drain.log').open('w') as log:
+        for spool in spools:
+            drained = subprocess.run(
+                [str(proxy), '--drain', str(spool.parent), '--timeout-ms', '120000'],
+                stdout=log, stderr=subprocess.STDOUT,
+            )
+            drain_exit = drain_exit or drained.returncode
+    drain_end = time.perf_counter()
+    drain_record = {
+        'drain_seconds': drain_end - drain_start,
+        'build_plus_drain_seconds': drain_end - start,
+        'drain_exit': drain_exit,
+        'spools': [str(spool) for spool in spools],
+    }
 lines = (out / f'{phase}.log').read_text(errors='replace').splitlines()
 record = {
     'phase': phase, 'seconds': seconds, 'exit': result.returncode,
     'hits': sum(line.startswith('Cache hit') for line in lines),
     'misses': sum(line.startswith('Cache miss') for line in lines),
     'command': command,
+    **drain_record,
 }
 (out / f'{phase}.json').write_text(json.dumps(record, indent=2) + '\n')
 print(json.dumps(record), flush=True)
 print('\n'.join(lines[-35:]), flush=True)
 if result.returncode:
     print('\n'.join(line for line in lines if 'error:' in line), flush=True)
-sys.exit(result.returncode)
+sys.exit(result.returncode or drain_record.get('drain_exit', 0))
