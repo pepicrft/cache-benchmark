@@ -21,6 +21,9 @@ command = [
     f'GCC_PREPROCESSOR_DEFINITIONS=$(inherited) BENCH_SALT={salt}',
     '-showBuildTimingSummary',
 ]
+profiler = None
+if os.environ.get('BENCH_PROFILE_CPU') == 'true':
+    profiler = subprocess.Popen([sys.executable, str(Path(__file__).with_name('profile_cpu.py')), phase])
 start = time.perf_counter()
 with (out / f'{phase}.log').open('w') as log:
     result = subprocess.run(command, cwd=os.environ['SOURCE'], stdout=log, stderr=subprocess.STDOUT)
@@ -47,12 +50,16 @@ if os.environ.get('BENCH_MEASURE_DRAIN') == 'true':
         'drain_exit': drain_exit,
         'spools': [str(spool) for spool in spools],
     }
+if profiler is not None:
+    profiler.terminate()
+    profiler.wait(timeout=30)
 lines = (out / f'{phase}.log').read_text(errors='replace').splitlines()
 record = {
     'phase': phase, 'seconds': seconds, 'exit': result.returncode,
     'hits': sum(line.startswith('Cache hit') for line in lines),
     'misses': sum(line.startswith('Cache miss') for line in lines),
     'command': command,
+    'profiled': profiler is not None,
     **drain_record,
 }
 (out / f'{phase}.json').write_text(json.dumps(record, indent=2) + '\n')

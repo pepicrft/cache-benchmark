@@ -17,6 +17,9 @@ on:
       measure_drain:
         type: boolean
         default: false
+      profile_floor:
+        type: boolean
+        default: false
     secrets:
       TUIST_TOKEN:
         required: true
@@ -128,6 +131,7 @@ jobs:
         env:
           PHASE: ${{ inputs.phase }}
           BENCH_MEASURE_DRAIN: ${{ inputs.measure_drain }}
+          BENCH_PROFILE_CPU: ${{ inputs.profile_floor }}
           TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
         run: |
           test ! -d "$DERIVED_DATA"
@@ -146,6 +150,45 @@ jobs:
             env -u TUIST_CAS_REMOTE_GRPC_URL "$proxy" --drain "$(dirname "$spool")" --timeout-ms 120000 >> "$BENCH_OUT/drain.log" 2>&1
           done < "$BENCH_OUT/spools.txt"
           tuist teardown cache > "$BENCH_OUT/teardown.log" 2>&1
+      - name: Measure hydrated local-only floor and CPU profile
+        if: inputs.profile_floor && steps.cache.outcome == 'success'
+        env:
+          REMOTE_PHASE: ${{ inputs.phase }}
+          TUIST_CAS_UPLOAD: 'false'
+          BENCH_MEASURE_DRAIN: 'false'
+        run: |
+          if launchctl print "gui/$(id -u)/tuist.cas-proxy" >/dev/null 2>&1; then
+            echo 'Proxy still running; local-only floor would be invalid' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, socket
+          path = os.path.expanduser('~/.local/state/tuist/cas-proxy.sock')
+          try:
+              socket.socket(socket.AF_UNIX).connect(path)
+          except (FileNotFoundError, ConnectionRefusedError):
+              print('Confirmed no proxy listener: plugin has no remote transport')
+          else:
+              raise RuntimeError('A proxy is still accepting connections')
+          PY
+          cp "$BENCH_OUT/cas.log" "$BENCH_OUT/remote-cas.log"
+          for variant in profiled unprofiled; do
+            rm -rf "$DERIVED_DATA"
+            export PHASE="local-$variant-$REMOTE_PHASE"
+            export TUIST_CAS_LOG="$BENCH_OUT/$PHASE-cas.log"
+            if [[ "$variant" = profiled ]]; then
+              export BENCH_PROFILE_CPU=true
+            else
+              export BENCH_PROFILE_CPU=false
+            fi
+            python3 harness/build.py "$PHASE"
+            python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          result = json.loads((Path(os.environ['BENCH_OUT']) / (os.environ['PHASE'] + '.json')).read_text())
+          assert result['exit'] == 0 and result['hits'] == 1045 and result['misses'] == 0, result
+          PY
+          done
       - name: Publish cached-build results before the baseline
         uses: actions/upload-artifact@v4
         if: always() && inputs.diagnostic != ''
