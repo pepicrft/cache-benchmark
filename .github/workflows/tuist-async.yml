@@ -1,0 +1,23 @@
+name: Tuist asynchronous global lookup prototype
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  restore:
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        mode: [shipped, async]
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: async-${{ matrix.mode }}-1
+      plugin_source: ${{ matrix.mode }}
+      diagnostic: full-background
+      salt: '46847605688'
+      baseline: false
+      measure_drain: true
+      profile_floor: true

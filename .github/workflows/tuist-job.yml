@@ -20,6 +20,9 @@ on:
       profile_floor:
         type: boolean
         default: false
+      plugin_source:
+        type: string
+        default: ''
     secrets:
       TUIST_TOKEN:
         required: true
@@ -44,6 +47,14 @@ jobs:
       - uses: actions/checkout@v5
         with:
           path: harness
+      - uses: actions/checkout@v5
+        if: inputs.plugin_source != ''
+        with:
+          repository: tuist/tuist
+          ref: ac7ca4708021fe56cac64c05431a15f1d8193531
+          path: tuist-source
+          sparse-checkout: cas-plugin
+          persist-credentials: false
       - uses: actions/checkout@v5
         with:
           repository: duongductrong/Snapzy
@@ -73,6 +84,28 @@ jobs:
             sleep 5
           done
           uptime >> "$BENCH_OUT/environment.txt"
+          python3 -c 'import time; print(time.time())' > "$BENCH_OUT/cache-setup-start.txt"
+      - name: Build pinned plugin and proxy outside timing
+        if: inputs.plugin_source != ''
+        working-directory: tuist-source
+        env:
+          PLUGIN_SOURCE: ${{ inputs.plugin_source }}
+        run: |
+          case "$PLUGIN_SOURCE" in
+            shipped) ;;
+            async) git apply "$GITHUB_WORKSPACE/harness/async-lookups.patch" ;;
+            *) exit 1 ;;
+          esac
+          git rev-parse HEAD > "$BENCH_OUT/plugin-source.txt"
+          git diff -- cas-plugin >> "$BENCH_OUT/plugin-source.txt"
+          rustup toolchain install 1.94.1 --profile minimal
+          cargo +1.94.1 build --locked --release --manifest-path cas-plugin/Cargo.toml > "$BENCH_OUT/plugin-build.log" 2>&1
+          for binary in libtuist_cas_plugin.dylib tuist-cas-proxy; do
+            target=$(find "$RUNNER_TEMP/tuist-cli" -type f -name "$binary" -print -quit)
+            test -n "$target"
+            cp "cas-plugin/target/release/$binary" "$target"
+            shasum -a 256 "$target" >> "$BENCH_OUT/plugin-binaries.txt"
+          done
           python3 -c 'import time; print(time.time())' > "$BENCH_OUT/cache-setup-start.txt"
       - name: Set up Tuist compilation cache
         id: cache
