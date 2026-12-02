@@ -52,10 +52,30 @@ def listening():
             return False
 
 
-def run(command, env, log):
+def run(command, env, log, verify_plugin=False):
     with log.open('a') as output:
-        subprocess.run(command, cwd=source, env=env, stdout=output,
-                       stderr=subprocess.STDOUT, check=True)
+        if not verify_plugin:
+            subprocess.run(command, cwd=source, env=env, stdout=output,
+                           stderr=subprocess.STDOUT, check=True)
+            return
+        # Xcode can unload the plugin or exit its service at build completion.
+        # Capture identity during the build, not after the process has gone.
+        with subprocess.Popen(command, cwd=source, env=env, stdout=output,
+                              stderr=subprocess.STDOUT) as process:
+            loaded = []
+            while process.poll() is None and not loaded:
+                for pid in hosts():
+                    files = subprocess.run(['lsof', '-p', str(pid), '-Fn'],
+                                           capture_output=True, text=True)
+                    loaded.extend(line for line in files.stdout.splitlines()
+                                  if 'libtuist_cas_plugin.dylib' in line)
+                if not loaded:
+                    time.sleep(5)
+            code = process.wait()
+        (Path(env['BENCH_OUT']) / 'loaded-plugins.txt').write_text('\n'.join(loaded) + '\n')
+        if code:
+            raise subprocess.CalledProcessError(code, command)
+        assert loaded and all(env['TUIST_CAS_PLUGIN_PATH'] in line for line in loaded), loaded
 
 
 def validate(path, reference=None):
@@ -114,15 +134,10 @@ for position, letter in enumerate(order, 1):
             if time.monotonic() > deadline:
                 raise RuntimeError('Proxy did not start')
             time.sleep(0.1)
-        run([sys.executable, str(harness / 'build.py'), 'remote'], env, phase / 'driver.log')
+        run([sys.executable, str(harness / 'build.py'), 'remote'], env, phase / 'driver.log',
+            verify_plugin=True)
         remote = validate(phase / 'remote.json', records[0]['remote'] if records else None)
         assert remote['drain_exit'] == 0, remote
-        loaded = []
-        for pid in hosts():
-            output = subprocess.check_output(['lsof', '-p', str(pid), '-Fn'], text=True)
-            loaded.extend(line for line in output.splitlines() if 'libtuist_cas_plugin.dylib' in line)
-        (phase / 'loaded-plugins.txt').write_text('\n'.join(loaded) + '\n')
-        assert loaded and all(str(binaries) in line for line in loaded), loaded
     finally:
         # build.py drains within the measured interval. Drain again on any
         # failure before teardown, retaining records rather than hiding errors.
