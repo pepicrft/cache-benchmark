@@ -36,8 +36,9 @@ jobs:
         working-directory: src
         run: |
           mkdir -p "$BENCH_OUT"
+          sudo xcode-select -s /Applications/Xcode_27.2.app
           xcodebuild -version | tee "$BENCH_OUT/xcode.txt"
-          xcodebuild -version | head -1 | grep -Fx 'Xcode 27.2'
+          grep -Fx 'Xcode 27.2' "$BENCH_OUT/xcode.txt"
           { uname -a; sw_vers; sysctl -n hw.ncpu hw.memsize; uptime; git rev-parse HEAD; } > "$BENCH_OUT/environment.txt"
           xcodebuild -resolvePackageDependencies -project Snapzy.xcodeproj -scheme Snapzy -clonedSourcePackagesDirPath "$PACKAGES" > "$BENCH_OUT/resolve.log" 2>&1
           git status --porcelain > "$BENCH_OUT/source-status.txt"
