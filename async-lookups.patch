@@ -1,5 +1,5 @@
 diff --git a/cas-plugin/src/lib.rs b/cas-plugin/src/lib.rs
-index 7752f347d3..e8eb2ad41f 100644
+index 7752f347d3..1ef5a4ca7f 100644
 --- a/cas-plugin/src/lib.rs
 +++ b/cas-plugin/src/lib.rs
 @@ -37,7 +37,7 @@ pub mod upstream;
@@ -11,7 +11,7 @@ index 7752f347d3..e8eb2ad41f 100644
  
  use proxy_proto::{ProxyClient, Resolution};
  use reapi::OpStats;
-@@ -447,6 +447,43 @@ struct CasState {
+@@ -447,6 +447,62 @@ struct CasState {
      stats_mat_store: OpStats,
      stats_mat_store_bytes: AtomicU64,
      stats_local_put_ms: AtomicU64,
@@ -21,26 +21,45 @@ index 7752f347d3..e8eb2ad41f 100644
 +
 +type QueryJob = Box<dyn FnOnce() + Send>;
 +
-+fn dispatch_query(job: QueryJob) {
-+    static QUERIES: OnceLock<std::sync::mpsc::SyncSender<QueryJob>> = OnceLock::new();
++fn dispatch_query(job: QueryJob) -> Result<(), QueryJob> {
++    static QUERIES: OnceLock<Option<std::sync::mpsc::SyncSender<QueryJob>>> = OnceLock::new();
 +    let sender = QUERIES.get_or_init(|| {
 +        let (sender, receiver) = std::sync::mpsc::sync_channel::<QueryJob>(256);
 +        let receiver = Arc::new(Mutex::new(receiver));
++        let mut started = 0;
 +        for _ in 0..8 {
 +            let receiver = Arc::clone(&receiver);
-+            std::thread::spawn(move || loop {
++            if std::thread::Builder::new().name("cas-query".into()).spawn(move || loop {
 +                let job = receiver.lock().unwrap().recv();
 +                let Ok(job) = job else { return };
 +                job();
-+            });
++            }).is_ok() {
++                started += 1;
++            }
 +        }
-+        sender
++        (started != 0).then_some(sender)
 +    });
-+    // Bound both thread count and queued work. Saturation falls back to the
-+    // existing caller-thread behavior rather than losing a callback.
-+    if let Err(error) = sender.try_send(job) {
-+        let (std::sync::mpsc::TrySendError::Full(job) | std::sync::mpsc::TrySendError::Disconnected(job)) = error;
-+        job();
++    let Some(sender) = sender else { return Err(job) };
++    sender.try_send(job).map_err(|error| match error {
++        std::sync::mpsc::TrySendError::Full(job) | std::sync::mpsc::TrySendError::Disconnected(job) => job,
++    })
++}
++
++thread_local! {
++    static IN_QUERY_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++struct QueryCallback(bool);
++
++impl QueryCallback {
++    fn enter() -> Self {
++        Self(IN_QUERY_CALLBACK.replace(true))
++    }
++}
++
++impl Drop for QueryCallback {
++    fn drop(&mut self) {
++        IN_QUERY_CALLBACK.set(self.0);
 +    }
 +}
 +
@@ -55,7 +74,16 @@ index 7752f347d3..e8eb2ad41f 100644
  }
  
  /// Process CPU (user+system) in milliseconds, for attributing wall-time gaps
-@@ -716,6 +753,8 @@ pub unsafe extern "C" fn llcas_cas_create(
+@@ -689,7 +745,7 @@ pub unsafe extern "C" fn llcas_cas_create(
+     if let (Some(store), Some(instance)) = (&store_key, &declared_instance) {
+         declare_instance(store, instance);
+     }
+-    let state_ptr = Box::into_raw(Box::new(CasState {
++    let state_ptr = Arc::into_raw(Arc::new(CasState {
+         up,
+         cas: upstream_cas,
+         proxy,
+@@ -716,6 +772,8 @@ pub unsafe extern "C" fn llcas_cas_create(
          stats_mat_store: OpStats::default(),
          stats_mat_store_bytes: AtomicU64::new(0),
          stats_local_put_ms: AtomicU64::new(0),
@@ -64,21 +92,53 @@ index 7752f347d3..e8eb2ad41f 100644
      }));
      state_ptr as llcas_cas_t
  }
-@@ -763,6 +802,13 @@ pub unsafe extern "C" fn llcas_cas_dispose(cas: llcas_cas_t) {
+@@ -762,19 +820,22 @@ pub unsafe extern "C" fn llcas_cas_dispose(cas: llcas_cas_t) {
+     if cas.is_null() {
          return;
      }
-     let state_ptr = cas as *mut CasState;
-+    {
-+        let state = &*state_ptr;
+-    let state_ptr = cas as *mut CasState;
+-    proxy_failure::handle_disposed(state_ptr as usize);
+-    {
+-        // Workers reference this state; join them before freeing anything.
+-        // Prefetches are droppable; queued uploads must flush.
+-        let state = &*state_ptr;
+-        // Drain FIRST: it sets the uploader's shutdown flag, which is what
+-        // tells a still-waiting sweeper to abort. Joining the sweeper before
+-        // the flag is set would serialize its startup delay onto every
+-        // process exit. Post-shutdown sweeper enqueues are dropped harmlessly
+-        // (the records persist for a later sweep).
+-        // Bounded drain keeps process exit off the build's critical path;
++    let state = Arc::from_raw(cas as *const CasState);
++    // A callback may release this or another handle. Waiting from a pool
++    // callback can deadlock on itself or on callbacks queued behind it. Each
++    // outstanding query retains an Arc, so native disposal is deferred safely.
++    if !IN_QUERY_CALLBACK.get() {
 +        let mut queries = state.queries.lock().unwrap();
 +        while *queries != 0 {
 +            queries = state.queries_done.wait(queries).unwrap();
 +        }
 +    }
-     proxy_failure::handle_disposed(state_ptr as usize);
-     {
-         // Workers reference this state; join them before freeing anything.
-@@ -1332,6 +1378,17 @@ unsafe fn actioncache_get_impl(
++}
+ 
++impl Drop for CasState {
++    fn drop(&mut self) {
++        let state = &*self;
++        proxy_failure::handle_disposed(state as *const CasState as usize);
+         // A summary only: most compiler processes exit without disposing (see the
+         // PublishRecord note above), so the per-event lines are the real signal.
+         // This does cover the build system's own instance, which issues the gets.
+@@ -810,9 +871,8 @@ pub unsafe extern "C" fn llcas_cas_dispose(cas: llcas_cas_t) {
+                 state.stats_local_put_ms.load(Ordering::Relaxed),
+             ));
+         }
+-        (state.up.llcas_cas_dispose)(state.cas);
++        unsafe { (state.up.llcas_cas_dispose)(state.cas) };
+     }
+-    drop(Box::from_raw(state_ptr));
+ }
+ 
+ 
+@@ -1332,6 +1392,17 @@ unsafe fn actioncache_get_impl(
          return LLCAS_LOOKUP_RESULT_NOTFOUND;
      }
  
@@ -96,7 +156,7 @@ index 7752f347d3..e8eb2ad41f 100644
      let _demand_guard = DemandWaitGuard { state, started: std::time::Instant::now() };
      let client = &state.proxy;
      let cas_path = state
-@@ -1589,21 +1646,47 @@ pub unsafe extern "C" fn llcas_actioncache_get_for_digest_async(
+@@ -1589,21 +1660,65 @@ pub unsafe extern "C" fn llcas_actioncache_get_for_digest_async(
  ) {
      let state = cas_state(cas);
      let key_bytes = std::slice::from_raw_parts(key.data, key.size).to_vec();
@@ -122,31 +182,370 @@ index 7752f347d3..e8eb2ad41f 100644
          LLCAS_LOOKUP_RESULT_ERROR
      });
 +    if globally && result == LLCAS_LOOKUP_RESULT_NOTFOUND {
-+        // Copy every borrowed input before returning. Disposal waits for this
-+        // handle's callbacks before releasing the native store or plugin state.
++        // Copy borrowed inputs and retain the native store through the callback.
 +        *state.queries.lock().unwrap() += 1;
 +        let state_ptr = state as *const CasState as usize;
++        Arc::increment_strong_count(state_ptr as *const CasState);
 +        let ctx = ctx_cb as usize;
-+        dispatch_query(Box::new(move || {
-+            let state = &*(state_ptr as *const CasState);
-+            let _completion = QueryCompletion(state);
++        let cancelled_job = Arc::clone(&cancelled);
++        let job: QueryJob = Box::new(move || {
++            let state = Arc::from_raw(state_ptr as *const CasState);
++            let _completion = QueryCompletion(&state);
 +            let mut value = llcas_objectid_t { opaque: 0 };
 +            let mut error = std::ptr::null_mut();
 +            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                if cancelled.load(Ordering::Relaxed) {
 +                    LLCAS_LOOKUP_RESULT_NOTFOUND
 +                } else {
-+                    actioncache_get_remote(state, &key_bytes, true, &mut value, &mut error)
++                    actioncache_get_remote(&state, &key_bytes, true, &mut value, &mut error)
 +                }
 +            }))
 +            .unwrap_or_else(|_| {
 +                set_error(&mut error, "tuist-cas-plugin: panic during cache query");
 +                LLCAS_LOOKUP_RESULT_ERROR
 +            });
++            // Cancellation may arrive while a bounded proxy request is active.
++            // Complete exactly once, but do not advertise its result as a hit.
++            let result = if cancelled.load(Ordering::Relaxed) {
++                llcas_string_dispose(error);
++                error = std::ptr::null_mut();
++                value = llcas_objectid_t { opaque: 0 };
++                LLCAS_LOOKUP_RESULT_NOTFOUND
++            } else {
++                result
++            };
++            let _callback = QueryCallback::enter();
 +            callback(ctx as *mut c_void, result, value, error);
-+        }));
++        });
++        if let Err(job) = dispatch_query(job) {
++            // Saturation (or failure to start any workers) must not block the
++            // caller or drop its callback. A cache miss can safely recompile.
++            cancelled_job.store(true, Ordering::Relaxed);
++            job();
++        }
 +        return;
 +    }
      callback(ctx_cb, result, value, error);
  }
  
+diff --git a/cas-plugin/tests/local_only_lookup.rs b/cas-plugin/tests/local_only_lookup.rs
+index 76c7d5508b..e2c75be81b 100644
+--- a/cas-plugin/tests/local_only_lookup.rs
++++ b/cas-plugin/tests/local_only_lookup.rs
+@@ -243,24 +243,24 @@ impl PluginCas {
+             _value: llcas_objectid_t,
+             error: *mut c_char,
+         ) {
+-            let slot = &mut *(ctx as *mut (llcas_lookup_result_t, usize));
+-            slot.0 = result;
+-            slot.1 += 1;
++            let sender = Box::from_raw(ctx as *mut std::sync::mpsc::Sender<llcas_lookup_result_t>);
+             take_error(error);
++            sender.send(result).unwrap();
+         }
+ 
+-        let mut slot: (llcas_lookup_result_t, usize) = (LLCAS_LOOKUP_RESULT_ERROR, 0);
++        let (sender, receiver) = std::sync::mpsc::channel::<llcas_lookup_result_t>();
+         unsafe {
+             tuist_cas_plugin::llcas_actioncache_get_for_digest_async(
+                 self.raw,
+                 llcas_digest_t { data: key.as_ptr(), size: key.len() },
+                 globally,
+-                &mut slot as *mut (llcas_lookup_result_t, usize) as *mut c_void,
++                Box::into_raw(Box::new(sender)) as *mut c_void,
+                 callback,
+                 ptr::null_mut(),
+             );
+         }
+-        slot
++        let result = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
++        (result, 1 + receiver.try_iter().count())
+     }
+ }
+ 
+diff --git a/cas-plugin/tests/unbacked_local_hit.rs b/cas-plugin/tests/unbacked_local_hit.rs
+index 01095f3da4..af9cf3b723 100644
+--- a/cas-plugin/tests/unbacked_local_hit.rs
++++ b/cas-plugin/tests/unbacked_local_hit.rs
+@@ -35,6 +35,144 @@ use tuist_cas_plugin::upstream_path;
+ 
+ // --- The behaviour under test --------------------------------------------------
+ 
++#[test]
++fn a_global_query_callback_can_dispose_its_store() {
++    const CHILD: &str = "TUIST_REENTRANT_DISPOSE_TEST";
++    if std::env::var_os(CHILD).is_none() {
++        let status = std::process::Command::new(std::env::current_exe().unwrap())
++            .args(["--exact", "a_global_query_callback_can_dispose_its_store", "--nocapture"])
++            .env(CHILD, "1")
++            .status().unwrap();
++        assert!(status.success());
++        return;
++    }
++    let Some(env) = Fixture::new("callback-dispose") else { return };
++    let key = env.cas.key_digest(b"callback-dispose");
++    let (sender, receiver) = std::sync::mpsc::channel::<llcas_lookup_result_t>();
++    type Context = (usize, std::sync::mpsc::Sender<llcas_lookup_result_t>);
++    unsafe extern "C" fn callback(ctx: *mut c_void, result: llcas_lookup_result_t, _: llcas_objectid_t, error: *mut c_char) {
++        let context = Box::from_raw(ctx as *mut Context);
++        take_error(error);
++        tuist_cas_plugin::llcas_cas_dispose(context.0 as llcas_cas_t);
++        context.1.send(result).unwrap();
++    }
++    let raw = env.cas.raw;
++    std::mem::forget(env.cas); // The callback consumes the handle's ownership.
++    unsafe {
++        tuist_cas_plugin::llcas_actioncache_get_for_digest_async(
++            raw,
++            llcas_digest_t { data: key.as_ptr(), size: key.len() },
++            true,
++            Box::into_raw(Box::new((raw as usize, sender))) as *mut c_void,
++            callback,
++            ptr::null_mut(),
++        );
++    }
++    assert_eq!(receiver.recv_timeout(std::time::Duration::from_secs(3)).unwrap(), LLCAS_LOOKUP_RESULT_NOTFOUND);
++}
++
++#[test]
++fn saturated_and_cancelled_global_queries_complete_once_without_blocking_submission() {
++    let Some(env) = Fixture::new("query-pressure") else { return };
++    let value = env.cas.store_object(b"a complete remote result");
++    env.proxy.answer_resolve_with_hit(&env.cas.digest_of(value));
++    let (release, gate) = std::sync::mpsc::channel();
++    *env.proxy.resolve_gate.lock().unwrap() = Some(gate);
++    type Reply = (usize, llcas_lookup_result_t);
++    type Context = (usize, std::sync::mpsc::Sender<Reply>);
++    unsafe extern "C" fn callback(ctx: *mut c_void, result: llcas_lookup_result_t, _: llcas_objectid_t, error: *mut c_char) {
++        let context = Box::from_raw(ctx as *mut Context);
++        take_error(error);
++        context.1.send((context.0, result)).unwrap();
++    }
++    let (sender, receiver) = std::sync::mpsc::channel::<Reply>();
++    let mut keys = Vec::new();
++    let mut tokens = Vec::new();
++    for index in 0_usize..280 {
++        let key = env.cas.key_digest(format!("query-pressure-{index}").as_bytes());
++        let mut token = ptr::null_mut();
++        unsafe {
++            tuist_cas_plugin::llcas_actioncache_get_for_digest_async(
++                env.cas.raw,
++                llcas_digest_t { data: key.as_ptr(), size: key.len() },
++                true,
++                Box::into_raw(Box::new((index, sender.clone()))) as *mut c_void,
++                callback,
++                &mut token,
++            );
++        }
++        keys.push(key);
++        tokens.push(token);
++        if index == 0 {
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
++            while env.proxy.resolves_for(&keys[0]) == 0 {
++                assert!(std::time::Instant::now() < deadline, "first query must reach the proxy");
++                std::thread::sleep(std::time::Duration::from_millis(1));
++            }
++        }
++    }
++    // One cancellation in flight, one still queued. Tokens may be disposed
++    // before callbacks: their flags must remain alive in the query jobs.
++    unsafe {
++        tuist_cas_plugin::llcas_cancellable_cancel(tokens[0]);
++        tuist_cas_plugin::llcas_cancellable_cancel(tokens[200]);
++        for token in tokens {
++            tuist_cas_plugin::llcas_cancellable_dispose(token);
++        }
++    }
++    let early: Vec<_> = receiver.try_iter().collect();
++    assert!(!early.is_empty(), "saturation must complete as a miss before the blocked proxy replies");
++    assert!(early.iter().all(|(_, result)| *result == LLCAS_LOOKUP_RESULT_NOTFOUND));
++    release.send(()).unwrap();
++    drop(env.cas);
++    let mut replies = early;
++    replies.extend(receiver.try_iter());
++    assert_eq!(replies.len(), 280, "all callbacks must finish before disposal returns");
++    let by_index: std::collections::HashMap<_, _> = replies.into_iter().collect();
++    assert_eq!(by_index.len(), 280, "each callback must fire once");
++    assert_eq!(by_index[&0], LLCAS_LOOKUP_RESULT_NOTFOUND);
++    assert_eq!(by_index[&200], LLCAS_LOOKUP_RESULT_NOTFOUND);
++    assert_eq!(env.proxy.resolves_for(&keys[200]), 0, "a cancelled queued query must not reach the proxy");
++    assert!(by_index.values().any(|result| *result == LLCAS_LOOKUP_RESULT_SUCCESS));
++}
++
++#[test]
++fn a_global_query_returns_before_the_remote_and_disposal_waits_for_its_callback() {
++    let Some(env) = Fixture::new("async-global") else { return };
++    let (release, gate) = std::sync::mpsc::channel();
++    *env.proxy.resolve_gate.lock().unwrap() = Some(gate);
++    let key = env.cas.key_digest(b"async-global");
++    let (completed, result) = std::sync::mpsc::channel::<llcas_lookup_result_t>();
++    unsafe extern "C" fn callback(
++        ctx: *mut c_void,
++        result: llcas_lookup_result_t,
++        _value: llcas_objectid_t,
++        error: *mut c_char,
++    ) {
++        let sender = &*(ctx as *const std::sync::mpsc::Sender<llcas_lookup_result_t>);
++        take_error(error);
++        sender.send(result).unwrap();
++    }
++    unsafe {
++        tuist_cas_plugin::llcas_actioncache_get_for_digest_async(
++            env.cas.raw,
++            llcas_digest_t { data: key.as_ptr(), size: key.len() },
++            true,
++            &completed as *const _ as *mut c_void,
++            callback,
++            ptr::null_mut(),
++        );
++    }
++    assert!(
++        matches!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
++        "the lookup must return before the blocked remote replies"
++    );
++    release.send(()).unwrap();
++    drop(env.cas);
++    assert_eq!(result.try_recv().unwrap(), LLCAS_LOOKUP_RESULT_NOTFOUND);
++    assert!(result.try_recv().is_err(), "exactly one callback must finish before disposal returns");
++}
++
+ #[test]
+ fn a_ci_put_returns_with_its_upload_still_spooled() {
+     const CHILD: &str = "TUIST_BACKGROUND_UPLOAD_TEST";
+@@ -207,28 +345,41 @@ fn a_remote_hit_whose_blobs_are_gone_is_a_compiler_miss() {
+ 
+ #[test]
+ fn a_global_query_materializes_before_advertising_a_hit() {
+-    let Some(env) = Fixture::new("global-prepare") else { return };
+-    let key = env.cas.key_digest(b"global-prepare");
+-    let value = env.absent_value_digest();
+-    env.proxy.answer_resolve_with_hit(&value);
+-    let store = env._store.path().to_path_buf();
+-    *env.proxy.materialize.lock().unwrap() = Some(Box::new(move || {
+-        PluginCas::open(&store).store_object(ABSENT_VALUE_CONTENT);
+-    }));
+-    let (result, served) = env.cas.actioncache_get_globally(&key);
+-    assert_eq!(result, LLCAS_LOOKUP_RESULT_SUCCESS);
+-    assert_eq!(env.cas.load(served), LLCAS_LOOKUP_RESULT_SUCCESS);
+-    assert_eq!(env.proxy.preparations_for(&value), 1);
++    for asynchronous in [false, true] {
++        let Some(env) = Fixture::new("global-prepare") else { return };
++        let key = env.cas.key_digest(b"global-prepare");
++        let value = env.absent_value_digest();
++        env.proxy.answer_resolve_with_hit(&value);
++        let store = env._store.path().to_path_buf();
++        *env.proxy.materialize.lock().unwrap() = Some(Box::new(move || {
++            PluginCas::open(&store).store_object(ABSENT_VALUE_CONTENT);
++        }));
++        let (result, served) = if asynchronous {
++            env.cas.global_get_async(&key)
++        } else {
++            env.cas.actioncache_get_globally(&key)
++        };
++        assert_eq!(result, LLCAS_LOOKUP_RESULT_SUCCESS);
++        assert_eq!(env.cas.load(served), LLCAS_LOOKUP_RESULT_SUCCESS);
++        assert_eq!(env.proxy.preparations_for(&value), 1);
++    }
+ }
+ 
+ #[test]
+ fn a_failed_global_preparation_is_a_miss_not_a_replay_failure() {
+-    let Some(env) = Fixture::new("global-unavailable") else { return };
+-    let key = env.cas.key_digest(b"global-unavailable");
+-    let value = env.absent_value_digest();
+-    env.proxy.answer_resolve_with_hit(&value);
+-    assert_eq!(env.cas.actioncache_get_globally(&key).0, LLCAS_LOOKUP_RESULT_NOTFOUND);
+-    assert_eq!(env.proxy.preparations_for(&value), 1);
++    for asynchronous in [false, true] {
++        let Some(env) = Fixture::new("global-unavailable") else { return };
++        let key = env.cas.key_digest(b"global-unavailable");
++        let value = env.absent_value_digest();
++        env.proxy.answer_resolve_with_hit(&value);
++        let result = if asynchronous {
++            env.cas.global_get_async(&key).0
++        } else {
++            env.cas.actioncache_get_globally(&key).0
++        };
++        assert_eq!(result, LLCAS_LOOKUP_RESULT_NOTFOUND);
++        assert_eq!(env.proxy.preparations_for(&value), 1);
++    }
+ }
+ 
+ #[test]
+@@ -884,6 +1035,27 @@ impl PluginCas {
+         self.get(key, true)
+     }
+ 
++    fn global_get_async(&self, key: &[u8]) -> (llcas_lookup_result_t, llcas_objectid_t) {
++        type Reply = (llcas_lookup_result_t, llcas_objectid_t);
++        unsafe extern "C" fn callback(ctx: *mut c_void, result: llcas_lookup_result_t, value: llcas_objectid_t, error: *mut c_char) {
++            let sender = Box::from_raw(ctx as *mut std::sync::mpsc::Sender<Reply>);
++            take_error(error);
++            sender.send((result, value)).unwrap();
++        }
++        let (sender, receiver) = std::sync::mpsc::channel::<Reply>();
++        unsafe {
++            tuist_cas_plugin::llcas_actioncache_get_for_digest_async(
++                self.raw,
++                llcas_digest_t { data: key.as_ptr(), size: key.len() },
++                true,
++                Box::into_raw(Box::new(sender)) as *mut c_void,
++                callback,
++                ptr::null_mut(),
++            );
++        }
++        receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
++    }
++
+     fn get(&self, key: &[u8], globally: bool) -> (llcas_lookup_result_t, llcas_objectid_t) {
+         unsafe {
+             let mut value = llcas_objectid_t { opaque: 0 };
+@@ -1022,6 +1194,7 @@ struct FakeProxy {
+     socket: PathBuf,
+     seen: Arc<Mutex<Vec<(u8, Vec<u8>)>>>,
+     resolve_answer: Arc<Mutex<Option<Vec<u8>>>>,
++    resolve_gate: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+     materialize: MaterializeOnRequest,
+     supports_preparation: Arc<AtomicBool>,
+     stopping: Arc<AtomicBool>,
+@@ -1032,16 +1205,17 @@ impl FakeProxy {
+         let listener = UnixListener::bind(socket).expect("bind fake proxy socket");
+         let seen: Arc<Mutex<Vec<(u8, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+         let resolve_answer: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
++        let resolve_gate: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>> = Arc::new(Mutex::new(None));
+         let stopping = Arc::new(AtomicBool::new(false));
+         let materialize: MaterializeOnRequest = Arc::new(Mutex::new(None));
+         let supports_preparation = Arc::new(AtomicBool::new(true));
+ 
+         let worker = (
+             seen.clone(), resolve_answer.clone(), stopping.clone(),
+-            materialize.clone(), supports_preparation.clone(),
++            materialize.clone(), supports_preparation.clone(), resolve_gate.clone(),
+         );
+         std::thread::spawn(move || {
+-            let (seen, resolve_answer, stopping, materialize, supports_preparation) = worker;
++            let (seen, resolve_answer, stopping, materialize, supports_preparation, resolve_gate) = worker;
+             for stream in listener.incoming() {
+                 if stopping.load(Ordering::SeqCst) {
+                     return;
+@@ -1049,6 +1223,11 @@ impl FakeProxy {
+                 let Ok(mut stream) = stream else { return };
+                 let Ok(request) = read_request(&mut stream) else { continue };
+                 seen.lock().unwrap().push((request.op, request.payload.clone()));
++                if request.op == OP_RESOLVE {
++                    if let Some(gate) = resolve_gate.lock().unwrap().take() {
++                        let _ = gate.recv_timeout(std::time::Duration::from_secs(5));
++                    }
++                }
+                 let (status, body) = match request.op {
+                     OP_RESOLVE => match resolve_answer.lock().unwrap().clone() {
+                         Some(value) => (STATUS_HIT, value),
+@@ -1072,7 +1251,7 @@ impl FakeProxy {
+             }
+         });
+ 
+-        Self { socket: socket.to_path_buf(), seen, resolve_answer, materialize, supports_preparation, stopping }
++        Self { socket: socket.to_path_buf(), seen, resolve_answer, resolve_gate, materialize, supports_preparation, stopping }
+     }
+ 
+     fn socket(&self) -> &Path {

@@ -1,0 +1,75 @@
+name: Tuist matched asynchronous lookup repeats
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  matched:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        order: [ABBA, BAAB]
+    env:
+      BENCH_SALT: '46847605688'
+      TUIST_CAS_ACCOUNT: cache-benchmark
+      TUIST_CAS_PROJECT: cache-benchmark
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: harness
+      - uses: actions/checkout@v5
+        with:
+          repository: tuist/tuist
+          ref: ac7ca4708021fe56cac64c05431a15f1d8193531
+          path: tuist-source
+          sparse-checkout: cas-plugin
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: duongductrong/Snapzy
+          ref: 7c7f41c52aa6521b5f44a18e3f70db1ebe3a7c90
+          path: src
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare identical binaries and dependencies outside timing
+        run: |
+          echo "SOURCE=$GITHUB_WORKSPACE/src" >> "$GITHUB_ENV"
+          echo "PACKAGES=$RUNNER_TEMP/benchmark-packages" >> "$GITHUB_ENV"
+          echo "DERIVED_DATA=$RUNNER_TEMP/benchmark-dd" >> "$GITHUB_ENV"
+          echo "BENCH_OUT=$RUNNER_TEMP/results" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/results"
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version | tee "$RUNNER_TEMP/results/xcode.txt"
+          grep -Fx 'Xcode 27.2' "$RUNNER_TEMP/results/xcode.txt"
+          { uname -a; sw_vers; sysctl -n hw.ncpu hw.memsize; } > "$RUNNER_TEMP/results/environment.txt"
+          xcodebuild -resolvePackageDependencies -project src/Snapzy.xcodeproj -scheme Snapzy -clonedSourcePackagesDirPath "$RUNNER_TEMP/benchmark-packages" > "$RUNNER_TEMP/results/resolve.log" 2>&1
+          printf 'project = "cache-benchmark/cache-benchmark"\n' > src/tuist.toml
+          curl -fsSL https://github.com/tuist/tuist/releases/download/4.218.2/tuist.zip -o "$RUNNER_TEMP/tuist.zip"
+          echo "3d1c06e7e5a393b73926702b6b6745c5b73adc8d41dd4efe1926e6a03cbd3332  $RUNNER_TEMP/tuist.zip" | shasum -a 256 --check
+          unzip -q "$RUNNER_TEMP/tuist.zip" -d "$RUNNER_TEMP/tuist-cli"
+          echo "$RUNNER_TEMP/tuist-cli" >> "$GITHUB_PATH"
+          rustup toolchain install 1.94.1 --profile minimal
+          for arm in shipped async; do
+            if [[ "$arm" = async ]]; then
+              git -C tuist-source apply "$GITHUB_WORKSPACE/harness/async-lookups.patch"
+            fi
+            git -C tuist-source diff -- cas-plugin > "$RUNNER_TEMP/results/$arm-source.patch"
+            cargo +1.94.1 build --locked --release --manifest-path tuist-source/cas-plugin/Cargo.toml > "$RUNNER_TEMP/results/$arm-build.log" 2>&1
+            mkdir -p "$RUNNER_TEMP/paired-$arm"
+            cp tuist-source/cas-plugin/target/release/{libtuist_cas_plugin.dylib,tuist-cas-proxy} "$RUNNER_TEMP/paired-$arm/"
+            shasum -a 256 "$RUNNER_TEMP/paired-$arm/"* > "$RUNNER_TEMP/results/$arm-binaries.txt"
+          done
+      - name: Run cold restores and local floors on the same VM
+        env:
+          TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+          BENCH_ORDER: ${{ matrix.order }}
+        run: python3 harness/matched.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tuist-matched-${{ matrix.order }}
+          path: ${{ env.BENCH_OUT }}
+          retention-days: 14

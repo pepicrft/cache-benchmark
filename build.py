@@ -32,7 +32,8 @@ seconds = time.perf_counter() - start
 drain_record = {}
 if os.environ.get('BENCH_MEASURE_DRAIN') == 'true':
     drain_start = time.perf_counter()
-    proxy = next((Path(os.environ['RUNNER_TEMP']) / 'tuist-cli').rglob('tuist-cas-proxy'))
+    proxy = (Path(os.environ['BENCH_PROXY_BIN']) if os.environ.get('BENCH_PROXY_BIN')
+             else next((Path(os.environ['RUNNER_TEMP']) / 'tuist-cli').rglob('tuist-cas-proxy')))
     spools = sorted((Path(os.environ['RUNNER_TEMP']) / 'benchmark-cas').rglob('tuist-spool'))
     if not spools:
         raise RuntimeError('No publication spool found; cannot verify drain')
