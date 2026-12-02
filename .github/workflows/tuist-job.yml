@@ -101,7 +101,7 @@ jobs:
             exit 1
           fi
           /usr/libexec/PlistBuddy -c 'Add :EnvironmentVariables:TUIST_CAS_LOG_RESOLVES string 1' "$plist"
-          if [ "$DIAGNOSTIC_MODE" = full-read ]; then
+          if [[ "$DIAGNOSTIC_MODE" = full-* ]]; then
             /usr/libexec/PlistBuddy -c 'Set :EnvironmentVariables:TUIST_CAS_PREFETCH full' "$plist"
           fi
           launchctl bootstrap "$domain" "$plist"
@@ -114,7 +114,7 @@ jobs:
             sleep 1
           done
           test "$ready" = true
-          if [ "$DIAGNOSTIC_MODE" != keys-write ]; then
+          if [[ "$DIAGNOSTIC_MODE" = *-read ]]; then
             echo 'TUIST_CAS_UPLOAD=false' >> "$GITHUB_ENV"
           fi
           printf '%s\n' "$DIAGNOSTIC_MODE" > "$BENCH_OUT/diagnostic-mode.txt"
