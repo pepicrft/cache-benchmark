@@ -43,7 +43,6 @@ jobs:
           xcodebuild -resolvePackageDependencies -project Snapzy.xcodeproj -scheme Snapzy -clonedSourcePackagesDirPath "$PACKAGES" > "$BENCH_OUT/resolve.log" 2>&1
           git status --porcelain > "$BENCH_OUT/source-status.txt"
           find . -name Package.resolved -exec shasum -a 256 {} \; > "$BENCH_OUT/package-pins.txt"
-          echo "NODE_OPTIONS=--import=$GITHUB_WORKSPACE/harness/trace-http.mjs" >> "$GITHUB_ENV"
           start=$SECONDS
           until sysctl -n vm.loadavg | awk '{ exit !($2 < 4) }'; do
             [ $((SECONDS - start)) -lt 600 ] || break
@@ -53,6 +52,8 @@ jobs:
           python3 -c 'import time; print(time.time())' > "$BENCH_OUT/cache-setup-start.txt"
       - uses: warmbuild/action@84454c083c0d21f5a8e8132f73464ad936228146
         id: cache
+        env:
+          NODE_OPTIONS: --import=${{ github.workspace }}/harness/trace-http.mjs
         with:
           workspace: ${{ env.SOURCE }}
           build: snapzy-${{ github.run_id }}
@@ -80,11 +81,10 @@ jobs:
       - name: Baseline on the same runner
         if: inputs.phase != 'seed'
         env:
-          XCODE_XCCONFIG_FILE: ''
           PHASE: baseline-${{ inputs.phase }}
         run: |
           rm -rf "$DERIVED_DATA"
-          python3 harness/build.py "$PHASE"
+          env -u XCODE_XCCONFIG_FILE python3 harness/build.py "$PHASE"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

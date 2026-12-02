@@ -96,11 +96,10 @@ jobs:
       - name: Baseline on the same runner
         if: inputs.phase != 'seed'
         env:
-          XCODE_XCCONFIG_FILE: ''
           PHASE: baseline-${{ inputs.phase }}
         run: |
           rm -rf "$DERIVED_DATA"
-          python3 harness/build.py "$PHASE"
+          env -u XCODE_XCCONFIG_FILE python3 harness/build.py "$PHASE"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
