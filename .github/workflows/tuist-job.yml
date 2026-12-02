@@ -5,6 +5,15 @@ on:
       phase:
         type: string
         required: true
+      salt:
+        type: string
+        default: ''
+      diagnostic:
+        type: string
+        default: ''
+      baseline:
+        type: boolean
+        default: true
     secrets:
       TUIST_TOKEN:
         required: true
@@ -15,7 +24,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 40
     env:
-      BENCH_SALT: ${{ github.run_id }}
+      BENCH_SALT: ${{ inputs.salt || github.run_id }}
       SOURCE: ${{ github.workspace }}/src
       TUIST_CAS_ACCOUNT: cache-benchmark
       TUIST_CAS_PROJECT: cache-benchmark
@@ -73,6 +82,42 @@ jobs:
           echo "COMPILATION_CACHE_CAS_PATH = $RUNNER_TEMP/benchmark-cas" >> "$BENCH_OUT/cache.xcconfig"
           echo "XCODE_XCCONFIG_FILE=$BENCH_OUT/cache.xcconfig" >> "$GITHUB_ENV"
           python3 -c 'import json,os,pathlib,time; p=pathlib.Path(os.environ["BENCH_OUT"]); (p/"cache-setup.json").write_text(json.dumps({"seconds":time.time()-float((p/"cache-setup-start.txt").read_text())}))'
+      - name: Apply isolated diagnostic intervention
+        if: inputs.diagnostic != ''
+        env:
+          DIAGNOSTIC_MODE: ${{ inputs.diagnostic }}
+        run: |
+          domain="gui/$(id -u)"
+          plist="$HOME/Library/LaunchAgents/tuist.cas-proxy.plist"
+          launchctl bootout "$domain/tuist.cas-proxy"
+          for _ in $(seq 1 60); do
+            if ! launchctl print "$domain/tuist.cas-proxy" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          if launchctl print "$domain/tuist.cas-proxy" >/dev/null 2>&1; then
+            echo 'Proxy did not stop within 60 seconds' >&2
+            exit 1
+          fi
+          /usr/libexec/PlistBuddy -c 'Add :EnvironmentVariables:TUIST_CAS_LOG_RESOLVES string 1' "$plist"
+          if [ "$DIAGNOSTIC_MODE" = full-read ]; then
+            /usr/libexec/PlistBuddy -c 'Set :EnvironmentVariables:TUIST_CAS_PREFETCH full' "$plist"
+          fi
+          launchctl bootstrap "$domain" "$plist"
+          ready=false
+          for _ in $(seq 1 60); do
+            if python3 -c 'import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.path.expanduser("~/.local/state/tuist/cas-proxy.sock")); s.close()' 2>/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = true
+          if [ "$DIAGNOSTIC_MODE" != keys-write ]; then
+            echo 'TUIST_CAS_UPLOAD=false' >> "$GITHUB_ENV"
+          fi
+          printf '%s\n' "$DIAGNOSTIC_MODE" > "$BENCH_OUT/diagnostic-mode.txt"
       - name: Build with empty DerivedData and client disk caches
         env:
           PHASE: ${{ inputs.phase }}
@@ -94,7 +139,7 @@ jobs:
           done < "$BENCH_OUT/spools.txt"
           tuist teardown cache > "$BENCH_OUT/teardown.log" 2>&1
       - name: Baseline on the same runner
-        if: inputs.phase != 'seed'
+        if: inputs.baseline && inputs.phase != 'seed'
         env:
           PHASE: baseline-${{ inputs.phase }}
         run: |

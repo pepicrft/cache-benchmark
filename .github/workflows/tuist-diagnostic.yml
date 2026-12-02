@@ -1,0 +1,20 @@
+name: Tuist restore diagnostic
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  restore:
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        mode: [keys-write, keys-read, full-read]
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: diagnostic-${{ matrix.mode }}
+      diagnostic: ${{ matrix.mode }}
+      salt: '46847605688'
+      baseline: false
