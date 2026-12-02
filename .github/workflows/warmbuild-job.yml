@@ -1,0 +1,92 @@
+name: One fresh-runner cache build
+on:
+  workflow_call:
+    inputs:
+      phase:
+        type: string
+        required: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    env:
+      BENCH_SALT: ${{ github.run_id }}
+      SOURCE: ${{ github.workspace }}/src
+    steps:
+      - name: Set isolated paths
+        run: |
+          echo "DERIVED_DATA=$RUNNER_TEMP/benchmark-dd" >> "$GITHUB_ENV"
+          echo "PACKAGES=$RUNNER_TEMP/benchmark-packages" >> "$GITHUB_ENV"
+          echo "BENCH_OUT=$RUNNER_TEMP/results" >> "$GITHUB_ENV"
+          echo "BENCH_HTTP_TRACE=$RUNNER_TEMP/results/http.jsonl" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          path: harness
+      - uses: actions/checkout@v5
+        with:
+          repository: duongductrong/Snapzy
+          ref: 7c7f41c52aa6521b5f44a18e3f70db1ebe3a7c90
+          path: src
+          submodules: recursive
+          persist-credentials: false
+      - name: Record environment and prepare dependencies outside timing
+        working-directory: src
+        run: |
+          mkdir -p "$BENCH_OUT"
+          xcodebuild -version | tee "$BENCH_OUT/xcode.txt"
+          xcodebuild -version | head -1 | grep -Fx 'Xcode 27.2'
+          { uname -a; sw_vers; sysctl -n hw.ncpu hw.memsize; uptime; git rev-parse HEAD; } > "$BENCH_OUT/environment.txt"
+          xcodebuild -resolvePackageDependencies -project Snapzy.xcodeproj -scheme Snapzy -clonedSourcePackagesDirPath "$PACKAGES" > "$BENCH_OUT/resolve.log" 2>&1
+          git status --porcelain > "$BENCH_OUT/source-status.txt"
+          find . -name Package.resolved -exec shasum -a 256 {} \; > "$BENCH_OUT/package-pins.txt"
+          echo "NODE_OPTIONS=--import=$GITHUB_WORKSPACE/harness/trace-http.mjs" >> "$GITHUB_ENV"
+          start=$SECONDS
+          until sysctl -n vm.loadavg | awk '{ exit !($2 < 4) }'; do
+            [ $((SECONDS - start)) -lt 600 ] || break
+            sleep 5
+          done
+          uptime >> "$BENCH_OUT/environment.txt"
+          python3 -c 'import time; print(time.time())' > "$BENCH_OUT/cache-setup-start.txt"
+      - uses: warmbuild/action@84454c083c0d21f5a8e8132f73464ad936228146
+        id: cache
+        with:
+          workspace: ${{ env.SOURCE }}
+          build: snapzy-${{ github.run_id }}
+          packages: 'false'
+          report: 'false'
+          typecheck: 'false'
+      - name: Build with empty DerivedData and client disk caches
+        env:
+          ENABLED: ${{ steps.cache.outputs.enabled }}
+          PHASE: ${{ inputs.phase }}
+        run: |
+          test "$ENABLED" = true
+          test ! -d "$DERIVED_DATA"
+          python3 -c 'import json,os,pathlib,time; p=pathlib.Path(os.environ["BENCH_OUT"]); (p/"cache-setup.json").write_text(json.dumps({"seconds":time.time()-float((p/"cache-setup-start.txt").read_text())}))'
+          cp "$XCODE_XCCONFIG_FILE" "$BENCH_OUT/cache.xcconfig"
+          python3 harness/build.py "$PHASE"
+      - name: Drain uploads and retain client counters
+        if: always() && steps.cache.outputs.enabled == 'true'
+        run: |
+          client=$(find "$RUNNER_WORKSPACE/../_actions/warmbuild/action" -path '*/action/client/warmbuild.mjs' -print -quit)
+          test -n "$client"
+          node "$client" stop --pid "$RUNNER_TEMP/warmbuild/warmbuild.pid"
+          cp "$RUNNER_TEMP/warmbuild/stats.json" "$BENCH_OUT/stats.json"
+          cp "$RUNNER_TEMP/warmbuild/warmbuild.log" "$BENCH_OUT/client.log"
+      - name: Baseline on the same runner
+        if: inputs.phase != 'seed'
+        env:
+          XCODE_XCCONFIG_FILE: ''
+          PHASE: baseline-${{ inputs.phase }}
+        run: |
+          rm -rf "$DERIVED_DATA"
+          python3 harness/build.py "$PHASE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: warmbuild-${{ inputs.phase }}
+          path: ${{ env.BENCH_OUT }}
+          retention-days: 14

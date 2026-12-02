@@ -1,0 +1,23 @@
+name: Warmbuild cache benchmark
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+env:
+  BENCH_SALT: ${{ github.run_id }}
+  WORKLOAD_SHA: 7c7f41c52aa6521b5f44a18e3f70db1ebe3a7c90
+jobs:
+  seed:
+    uses: ./.github/workflows/warmbuild-job.yml
+    with:
+      phase: seed
+  restore:
+    needs: seed
+    strategy:
+      max-parallel: 1
+      matrix:
+        round: [1, 2, 3]
+    uses: ./.github/workflows/warmbuild-job.yml
+    with:
+      phase: restore-${{ matrix.round }}
