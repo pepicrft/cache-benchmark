@@ -186,7 +186,11 @@ jobs:
           import json, os
           from pathlib import Path
           result = json.loads((Path(os.environ['BENCH_OUT']) / (os.environ['PHASE'] + '.json')).read_text())
-          assert result['exit'] == 0 and result['hits'] == 1045 and result['misses'] == 0, result
+          assert result['exit'] == 0 and result['misses'] == 0, result
+          assert result['hits'] == result['summary_hits'] == result['cacheable_tasks'] and result['hits'] > 0, result
+          remote = json.loads((Path(os.environ['BENCH_OUT']) / (os.environ['REMOTE_PHASE'] + '.json')).read_text())
+          for name in ('SwiftCompile', 'CompileC', 'Ld'):
+              assert result['task_counts'][name] == remote['task_counts'][name], (name, result, remote)
           PY
           done
       - name: Publish cached-build results before the baseline

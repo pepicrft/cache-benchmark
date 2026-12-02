@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -54,12 +55,19 @@ if profiler is not None:
     profiler.terminate()
     profiler.wait(timeout=30)
 lines = (out / f'{phase}.log').read_text(errors='replace').splitlines()
+summary = re.search(r'note: (\d+) hits / (\d+) cacheable tasks', '\n'.join(lines))
 record = {
     'phase': phase, 'seconds': seconds, 'exit': result.returncode,
     'hits': sum(line.startswith('Cache hit') for line in lines),
     'misses': sum(line.startswith('Cache miss') for line in lines),
     'command': command,
     'profiled': profiler is not None,
+    'cacheable_tasks': int(summary[2]) if summary else None,
+    'summary_hits': int(summary[1]) if summary else None,
+    'task_counts': {
+        name: int(count)
+        for name, count in re.findall(r'^([\w ]+) \((\d+) tasks\) \|', '\n'.join(lines), re.MULTILINE)
+    },
     **drain_record,
 }
 (out / f'{phase}.json').write_text(json.dumps(record, indent=2) + '\n')
