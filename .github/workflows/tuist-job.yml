@@ -20,6 +20,9 @@ on:
       profile_floor:
         type: boolean
         default: false
+      profile_stacks:
+        type: boolean
+        default: false
       plugin_source:
         type: string
         default: ''
@@ -45,7 +48,7 @@ jobs:
       TUIST_CAS_PROJECT: cache-benchmark
       CLI_VERSION: ${{ inputs.cli_version }}
       CLI_SHA256: ${{ inputs.cli_sha256 }}
-      BENCH_PROFILE_STACKS: 'false'
+      BENCH_PROFILE_STACKS: ${{ inputs.profile_stacks }}
     steps:
       - name: Set isolated paths
         run: |

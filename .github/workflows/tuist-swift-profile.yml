@@ -1,0 +1,19 @@
+name: Released canary Swift cache gap profiles
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  profile:
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: swift-profile
+      salt: '47100084766'
+      baseline: false
+      measure_drain: true
+      profile_floor: true
+      profile_stacks: true
+      cli_version: 4.220.0-canary.65
+      cli_sha256: 0bea7ad4bc8c170cea20bdb238394e608bdd46077caa430bad116017b32559bf
