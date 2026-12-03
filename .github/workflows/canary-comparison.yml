@@ -45,13 +45,13 @@ jobs:
     uses: ./.github/workflows/warmbuild-job.yml
     with:
       phase: restore-1
-      profile_floor: true
+      profile_cpu: true
   warmbuild-second:
     needs: warmbuild-first
     uses: ./.github/workflows/warmbuild-job.yml
     with:
       phase: restore-2
-      profile_floor: true
+      profile_cpu: true
   tuist-second:
     needs: warmbuild-second
     uses: ./.github/workflows/tuist-job.yml
