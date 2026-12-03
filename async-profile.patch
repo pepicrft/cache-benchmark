@@ -1,0 +1,92 @@
+--- a/cas-plugin/src/lib.rs
++++ b/cas-plugin/src/lib.rs
+@@ -454,6 +454,11 @@
+ struct QueryTracker {
+     pending: Mutex<usize>,
+     done: Condvar,
++    queue_wait: OpStats,
++    resolve: OpStats,
++    prepare: OpStats,
++    graph: OpStats,
++    callback: OpStats,
+ }
+ 
+ type QueryJob = Box<dyn FnOnce() + Send>;
+@@ -840,6 +845,14 @@
+     fn drop(&mut self) {
+         let state = &*self;
+         proxy_failure::handle_disposed(state as *const CasState as usize);
++        log_line(&format!(
++            "query profile: queue {} | resolve {} | prepare {} | graph {} | callback {}",
++            state.queries.queue_wait.summary(),
++            state.queries.resolve.summary(),
++            state.queries.prepare.summary(),
++            state.queries.graph.summary(),
++            state.queries.callback.summary(),
++        ));
+         // A summary only: most compiler processes exit without disposing (see the
+         // PublishRecord note above), so the per-event lines are the real signal.
+         // This does cover the build system's own instance, which issues the gets.
+@@ -1414,7 +1427,10 @@
+         .as_ref()
+         .map(|dir| dir.to_string_lossy().into_owned())
+         .unwrap_or_default();
+-    match client.resolve(&cas_path, &state.instance(), key) {
++    let started = std::time::Instant::now();
++    let resolved = client.resolve(&cas_path, &state.instance(), key);
++    state.queries.resolve.record(started.elapsed());
++    match resolved {
+         Ok(Resolution::Hit(value_digest)) => {
+             proxy_failure::proxy_answered();
+             let value_digest_t =
+@@ -1435,9 +1451,10 @@
+             // A failed global restore remains a miss, before Clang commits to
+             // replay. The proxy withholds the root until every child is ready.
+             if globally && !value_graph_is_available(state, value_id) {
+-                if let Err(message) =
+-                    client.prepare_action(&cas_path, &state.instance(), &value_digest)
+-                {
++                let started = std::time::Instant::now();
++                let prepared = client.prepare_action(&cas_path, &state.instance(), &value_digest);
++                state.queries.prepare.record(started.elapsed());
++                if let Err(message) = prepared {
+                     log_line(&format!("proxy graph preparation failed: {message}"));
+                     if report_proxy_failure(state, globally, &message, error) {
+                         return LLCAS_LOOKUP_RESULT_ERROR;
+@@ -1507,7 +1524,10 @@
+ /// alone accepts graphs written incompletely by older proxies. Do not memoize a
+ /// positive result: another process can rotate the shared store between gets.
+ unsafe fn value_graph_is_available(state: &CasState, value: llcas_objectid_t) -> bool {
+-    local_graph_is_available(state.up, state.cas, value)
++    let started = std::time::Instant::now();
++    let available = local_graph_is_available(state.up, state.cas, value);
++    state.queries.graph.record(started.elapsed());
++    available
+ }
+ 
+ /// The ids and loaded references must belong to the same live CAS handle.
+@@ -1686,12 +1706,14 @@
+         let state_ptr = state as *const CasState as usize;
+         Arc::increment_strong_count(state_ptr as *const CasState);
+         let ctx = ctx_cb as usize;
++        let queued = std::time::Instant::now();
+         let job: QueryJob = Box::new(move || {
+             // Drop the native-store owner BEFORE waking an ordinary disposer.
+             // The independent tracker outlives the store even when a callback
+             // has already released the handle's original ownership.
+             let _completion = QueryCompletion(queries);
+             let state = Arc::from_raw(state_ptr as *const CasState);
++            state.queries.queue_wait.record(queued.elapsed());
+             let mut value = llcas_objectid_t { opaque: 0 };
+             let mut error = std::ptr::null_mut();
+             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+@@ -1718,7 +1740,9 @@
+                 result
+             };
+             let _callback = QueryCallback::enter();
++            let started = std::time::Instant::now();
+             callback(ctx as *mut c_void, result, value, error);
++            state.queries.callback.record(started.elapsed());
+         });
+         if let Err(job) = dispatch_query(job) {
+             // Preserve hits under bursts without growing the queue or spawning

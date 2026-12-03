@@ -18,7 +18,8 @@ sock = Path.home() / '.local/state/tuist/cas-proxy.sock'
 domain = f'gui/{os.getuid()}'
 plist = Path.home() / 'Library/LaunchAgents/tuist.cas-proxy.plist'
 order = os.environ['BENCH_ORDER']
-if order not in ('ABBA', 'BAAB'):
+profiling = os.environ.get('BENCH_PROFILE_CPU') == 'true'
+if order not in ('ABBA', 'BAAB') and not (profiling and order == 'B'):
     raise ValueError(order)
 
 
@@ -89,14 +90,18 @@ def validate(path, reference=None):
 
 
 records = []
-for position, letter in enumerate(order, 1):
+phases = list(enumerate(order, 1))
+if profiling:
+    phases.insert(0, (0, 'B'))  # Untimed host/toolchain warm-up, never a result.
+for position, letter in phases:
     arm = {'A': 'shipped', 'B': 'async'}[letter]
     phase = out / f'{position}-{arm}'
     phase.mkdir(parents=True)
     binaries = root / f'paired-{arm}'
     cas = root / 'benchmark-cas'
     env = dict(os.environ, BENCH_OUT=str(phase), BENCH_PROXY_BIN=str(binaries / 'tuist-cas-proxy'),
-               BENCH_MEASURE_DRAIN='true', BENCH_PROFILE_CPU='false',
+               BENCH_MEASURE_DRAIN='true',
+               BENCH_PROFILE_CPU='true' if profiling and position > 0 else 'false',
                TUIST_CAS_PLUGIN_PATH=str(binaries / 'libtuist_cas_plugin.dylib'),
                TUIST_CAS_PROXY_PATH=str(binaries / 'tuist-cas-proxy'),
                TUIST_CAS_PROXY_REGISTRY=str(root / 'matched-state' / str(position) / 'registry'),
@@ -152,6 +157,21 @@ for position, letter in enumerate(order, 1):
                      TUIST_CAS_LOG=str(phase / 'local-cas.log'))
     run([sys.executable, str(harness / 'build.py'), 'local'], local_env, phase / 'driver.log')
     local = validate(phase / 'local.json', remote)
+    if position == 0:
+        # A bounded settling period does not prove the physical host is idle.
+        # Retain every load observation and report whether the threshold held.
+        deadline = time.monotonic() + 120
+        observations = []
+        while True:
+            load = os.getloadavg()[0]
+            observations.append(dict(at=time.time(), load=load))
+            if load <= 2 * os.cpu_count() or time.monotonic() >= deadline:
+                break
+            time.sleep(5)
+        (out / 'settling.json').write_text(json.dumps(dict(
+            observations=observations, threshold=2 * os.cpu_count(),
+            settled=load <= 2 * os.cpu_count()), indent=2))
+        continue
     records.append(dict(position=position, arm=arm, remote=remote, local=local))
     (out / 'matched-summary.json').write_text(json.dumps(dict(order=order, records=records), indent=2))
     print(json.dumps(dict(position=position, arm=arm, build=remote['seconds'],

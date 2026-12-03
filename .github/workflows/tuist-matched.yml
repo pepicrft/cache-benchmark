@@ -7,6 +7,10 @@ on:
         type: choice
         default: both
         options: [both, ABBA, BAAB]
+      profile:
+        description: Profile one async restore and local floor after an untimed warm-up pair
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -17,9 +21,10 @@ jobs:
       max-parallel: 1
       fail-fast: false
       matrix:
-        order: ${{ fromJSON(inputs.order == 'ABBA' && '["ABBA"]' || inputs.order == 'BAAB' && '["BAAB"]' || '["ABBA", "BAAB"]') }}
+        order: ${{ fromJSON(inputs.profile && '["B"]' || inputs.order == 'ABBA' && '["ABBA"]' || inputs.order == 'BAAB' && '["BAAB"]' || '["ABBA", "BAAB"]') }}
     env:
       BENCH_SALT: '46847605688'
+      BENCH_PROFILE_CPU: ${{ inputs.profile && 'true' || 'false' }}
       TUIST_CAS_ACCOUNT: cache-benchmark
       TUIST_CAS_PROJECT: cache-benchmark
     steps:
@@ -61,6 +66,9 @@ jobs:
           for arm in shipped async; do
             if [[ "$arm" = async ]]; then
               git -C tuist-source apply "$GITHUB_WORKSPACE/harness/async-lookups.patch"
+              if [[ "$BENCH_PROFILE_CPU" = true ]]; then
+                git -C tuist-source apply "$GITHUB_WORKSPACE/harness/async-profile.patch"
+              fi
             fi
             git -C tuist-source diff -- cas-plugin > "$RUNNER_TEMP/results/$arm-source.patch"
             cargo +1.94.1 build --locked --release --manifest-path tuist-source/cas-plugin/Cargo.toml > "$RUNNER_TEMP/results/$arm-build.log" 2>&1
