@@ -1,0 +1,66 @@
+name: Released canary versus Warmbuild
+on:
+  workflow_dispatch:
+    inputs:
+      cli_version:
+        description: Published CLI canary containing the async workers
+        type: string
+        required: true
+      cli_sha256:
+        description: SHA-256 of the published universal macOS archive
+        type: string
+        required: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  seed-tuist:
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: seed
+      baseline: false
+      measure_drain: true
+      cli_version: ${{ inputs.cli_version }}
+      cli_sha256: ${{ inputs.cli_sha256 }}
+  seed-warmbuild:
+    uses: ./.github/workflows/warmbuild-job.yml
+    with:
+      phase: seed
+  tuist-first:
+    needs: [seed-tuist, seed-warmbuild]
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: canary-1
+      baseline: false
+      measure_drain: true
+      profile_floor: true
+      cli_version: ${{ inputs.cli_version }}
+      cli_sha256: ${{ inputs.cli_sha256 }}
+  warmbuild-first:
+    needs: tuist-first
+    uses: ./.github/workflows/warmbuild-job.yml
+    with:
+      phase: restore-1
+      profile_floor: true
+  warmbuild-second:
+    needs: warmbuild-first
+    uses: ./.github/workflows/warmbuild-job.yml
+    with:
+      phase: restore-2
+      profile_floor: true
+  tuist-second:
+    needs: warmbuild-second
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      phase: canary-2
+      baseline: false
+      measure_drain: true
+      profile_floor: true
+      cli_version: ${{ inputs.cli_version }}
+      cli_sha256: ${{ inputs.cli_sha256 }}

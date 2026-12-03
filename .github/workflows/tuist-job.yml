@@ -23,6 +23,12 @@ on:
       plugin_source:
         type: string
         default: ''
+      cli_version:
+        type: string
+        default: '4.218.2'
+      cli_sha256:
+        type: string
+        default: '3d1c06e7e5a393b73926702b6b6745c5b73adc8d41dd4efe1926e6a03cbd3332'
     secrets:
       TUIST_TOKEN:
         required: true
@@ -37,6 +43,9 @@ jobs:
       SOURCE: ${{ github.workspace }}/src
       TUIST_CAS_ACCOUNT: cache-benchmark
       TUIST_CAS_PROJECT: cache-benchmark
+      CLI_VERSION: ${{ inputs.cli_version }}
+      CLI_SHA256: ${{ inputs.cli_sha256 }}
+      BENCH_PROFILE_STACKS: 'false'
     steps:
       - name: Set isolated paths
         run: |
@@ -74,8 +83,8 @@ jobs:
           git status --porcelain > "$BENCH_OUT/source-status.txt"
           find . -name Package.resolved -exec shasum -a 256 {} \; > "$BENCH_OUT/package-pins.txt"
           printf 'project = "cache-benchmark/cache-benchmark"\n' > tuist.toml
-          curl --fail --silent --show-error --location https://github.com/tuist/tuist/releases/download/4.218.2/tuist.zip -o "$RUNNER_TEMP/tuist.zip"
-          echo "3d1c06e7e5a393b73926702b6b6745c5b73adc8d41dd4efe1926e6a03cbd3332  $RUNNER_TEMP/tuist.zip" | shasum -a 256 --check
+          curl --fail --silent --show-error --location "https://github.com/tuist/tuist/releases/download/$CLI_VERSION/tuist.zip" -o "$RUNNER_TEMP/tuist.zip"
+          echo "$CLI_SHA256  $RUNNER_TEMP/tuist.zip" | shasum -a 256 --check
           unzip -q "$RUNNER_TEMP/tuist.zip" -d "$RUNNER_TEMP/tuist-cli"
           echo "$RUNNER_TEMP/tuist-cli" >> "$GITHUB_PATH"
           start=$SECONDS
@@ -114,9 +123,14 @@ jobs:
           TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
         run: |
           tuist version | tee "$BENCH_OUT/tuist-version.txt"
+          grep -Fx "$CLI_VERSION" "$BENCH_OUT/tuist-version.txt"
           tuist setup cache > "$BENCH_OUT/setup.log" 2>&1
           test -S "$HOME/.local/state/tuist/cas-proxy.sock"
           test -s "$HOME/.local/state/tuist/libtuist_cas_plugin.dylib"
+          bundled=$(find "$RUNNER_TEMP/tuist-cli" -type f -name libtuist_cas_plugin.dylib -print -quit)
+          test -n "$bundled"
+          cmp "$bundled" "$HOME/.local/state/tuist/libtuist_cas_plugin.dylib"
+          shasum -a 256 "$bundled" "$HOME/.local/state/tuist/libtuist_cas_plugin.dylib" > "$BENCH_OUT/plugin-binaries.txt"
           cp "$GITHUB_WORKSPACE/harness/tuist.xcconfig" "$BENCH_OUT/cache.xcconfig"
           echo "COMPILATION_CACHE_CAS_PATH = $RUNNER_TEMP/benchmark-cas" >> "$BENCH_OUT/cache.xcconfig"
           echo "XCODE_XCCONFIG_FILE=$BENCH_OUT/cache.xcconfig" >> "$GITHUB_ENV"
@@ -222,6 +236,8 @@ jobs:
           assert result['exit'] == 0 and result['misses'] == 0, result
           assert result['hits'] == result['summary_hits'] == result['cacheable_tasks'] and result['hits'] > 0, result
           remote = json.loads((Path(os.environ['BENCH_OUT']) / (os.environ['REMOTE_PHASE'] + '.json')).read_text())
+          assert remote['exit'] == 0 and remote['misses'] == 0 and remote['drain_exit'] == 0, remote
+          assert remote['hits'] == remote['summary_hits'] == remote['cacheable_tasks'] > 0, remote
           for name in ('SwiftCompile', 'CompileC', 'Ld'):
               assert result['task_counts'][name] == remote['task_counts'][name], (name, result, remote)
           PY

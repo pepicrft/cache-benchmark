@@ -30,7 +30,21 @@ with (out / f'{phase}.log').open('w') as log:
     result = subprocess.run(command, cwd=os.environ['SOURCE'], stdout=log, stderr=subprocess.STDOUT)
 seconds = time.perf_counter() - start
 drain_record = {}
-if os.environ.get('BENCH_MEASURE_DRAIN') == 'true':
+if os.environ.get('BENCH_WARMBUILD_CLIENT'):
+    drain_start = time.perf_counter()
+    with (out / 'timed-drain.log').open('w') as log:
+        drained = subprocess.run(
+            ['node', os.environ['BENCH_WARMBUILD_CLIENT'], 'stop', '--pid',
+             str(Path(os.environ['RUNNER_TEMP']) / 'warmbuild/warmbuild.pid')],
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+    drain_end = time.perf_counter()
+    drain_record = {
+        'drain_seconds': drain_end - drain_start,
+        'build_plus_drain_seconds': drain_end - start,
+        'drain_exit': drained.returncode,
+    }
+elif os.environ.get('BENCH_MEASURE_DRAIN') == 'true':
     drain_start = time.perf_counter()
     proxy = (Path(os.environ['BENCH_PROXY_BIN']) if os.environ.get('BENCH_PROXY_BIN')
              else next((Path(os.environ['RUNNER_TEMP']) / 'tuist-cli').rglob('tuist-cas-proxy')))

@@ -5,6 +5,9 @@ on:
       phase:
         type: string
         required: true
+      profile_floor:
+        type: boolean
+        default: false
 permissions:
   contents: read
   id-token: write
@@ -15,6 +18,7 @@ jobs:
     env:
       BENCH_SALT: ${{ github.run_id }}
       SOURCE: ${{ github.workspace }}/src
+      BENCH_PROFILE_STACKS: 'false'
     steps:
       - name: Set isolated paths
         run: |
@@ -64,11 +68,16 @@ jobs:
         env:
           ENABLED: ${{ steps.cache.outputs.enabled }}
           PHASE: ${{ inputs.phase }}
+          BENCH_PROFILE_CPU: ${{ inputs.profile_floor }}
         run: |
           test "$ENABLED" = true
           test ! -d "$DERIVED_DATA"
           python3 -c 'import json,os,pathlib,time; p=pathlib.Path(os.environ["BENCH_OUT"]); (p/"cache-setup.json").write_text(json.dumps({"seconds":time.time()-float((p/"cache-setup-start.txt").read_text())}))'
           cp "$XCODE_XCCONFIG_FILE" "$BENCH_OUT/cache.xcconfig"
+          if [[ '${{ inputs.profile_floor }}' = true ]]; then
+            export BENCH_WARMBUILD_CLIENT=$(find "$RUNNER_WORKSPACE/../_actions/warmbuild/action" -path '*/action/client/warmbuild.mjs' -print -quit)
+            test -n "$BENCH_WARMBUILD_CLIENT"
+          fi
           python3 harness/build.py "$PHASE"
       - name: Drain uploads and retain client counters
         if: always() && steps.cache.outputs.enabled == 'true'
@@ -78,8 +87,33 @@ jobs:
           node "$client" stop --pid "$RUNNER_TEMP/warmbuild/warmbuild.pid"
           cp "$RUNNER_TEMP/warmbuild/stats.json" "$BENCH_OUT/stats.json"
           cp "$RUNNER_TEMP/warmbuild/warmbuild.log" "$BENCH_OUT/client.log"
+      - name: Measure local replay without a remote service
+        if: inputs.profile_floor && inputs.phase != 'seed'
+        env:
+          PHASE: local-${{ inputs.phase }}
+          REMOTE_PHASE: ${{ inputs.phase }}
+          BENCH_PROFILE_CPU: 'true'
+        run: |
+          test ! -f "$RUNNER_TEMP/warmbuild/warmbuild.pid"
+          rm -rf "$DERIVED_DATA"
+          cp "$BENCH_OUT/cache.xcconfig" "$BENCH_OUT/local.xcconfig"
+          echo 'COMPILATION_CACHE_REMOTE_SERVICE_PATH = ' >> "$BENCH_OUT/local.xcconfig"
+          export XCODE_XCCONFIG_FILE="$BENCH_OUT/local.xcconfig"
+          python3 harness/build.py "$PHASE"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          out = Path(os.environ['BENCH_OUT'])
+          remote = json.loads((out / (os.environ['REMOTE_PHASE'] + '.json')).read_text())
+          local = json.loads((out / (os.environ['PHASE'] + '.json')).read_text())
+          for result in (remote, local):
+              assert result['exit'] == 0 and result['misses'] == 0, result
+              assert result['hits'] == result['summary_hits'] == result['cacheable_tasks'] > 0, result
+          for task in ('SwiftCompile', 'CompileC', 'Ld'):
+              assert local['task_counts'][task] == remote['task_counts'][task], (task, remote, local)
+          PY
       - name: Baseline on the same runner
-        if: inputs.phase != 'seed'
+        if: inputs.phase != 'seed' && !inputs.profile_floor
         env:
           PHASE: baseline-${{ inputs.phase }}
         run: |
