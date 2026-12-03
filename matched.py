@@ -19,6 +19,9 @@ domain = f'gui/{os.getuid()}'
 plist = Path.home() / 'Library/LaunchAgents/tuist.cas-proxy.plist'
 order = os.environ['BENCH_ORDER']
 profiling = os.environ.get('BENCH_PROFILE_CPU') == 'true'
+worker_comparison = os.environ.get('BENCH_WORKER_COMPARISON') == 'true'
+if profiling and worker_comparison:
+    raise ValueError('Single profile and matched worker comparison are mutually exclusive')
 if order not in ('ABBA', 'BAAB') and not (profiling and order == 'B'):
     raise ValueError(order)
 
@@ -91,17 +94,18 @@ def validate(path, reference=None):
 
 records = []
 phases = list(enumerate(order, 1))
-if profiling:
+if profiling or worker_comparison:
     phases.insert(0, (0, 'B'))  # Untimed host/toolchain warm-up, never a result.
 for position, letter in phases:
-    arm = {'A': 'shipped', 'B': 'async'}[letter]
+    arms = {'A': 'workers8', 'B': 'workers16'} if worker_comparison else {'A': 'shipped', 'B': 'async'}
+    arm = arms[letter]
     phase = out / f'{position}-{arm}'
     phase.mkdir(parents=True)
     binaries = root / f'paired-{arm}'
     cas = root / 'benchmark-cas'
     env = dict(os.environ, BENCH_OUT=str(phase), BENCH_PROXY_BIN=str(binaries / 'tuist-cas-proxy'),
                BENCH_MEASURE_DRAIN='true',
-               BENCH_PROFILE_CPU='true' if profiling and position > 0 else 'false',
+               BENCH_PROFILE_CPU='true' if (profiling or worker_comparison) and position > 0 else 'false',
                TUIST_CAS_PLUGIN_PATH=str(binaries / 'libtuist_cas_plugin.dylib'),
                TUIST_CAS_PROXY_PATH=str(binaries / 'tuist-cas-proxy'),
                TUIST_CAS_PROXY_REGISTRY=str(root / 'matched-state' / str(position) / 'registry'),

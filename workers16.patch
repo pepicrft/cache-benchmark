@@ -1,0 +1,11 @@
+--- a/cas-plugin/src/lib.rs
++++ b/cas-plugin/src/lib.rs
+@@ -464,7 +464,7 @@
+         let (sender, receiver) = std::sync::mpsc::sync_channel::<QueryJob>(256);
+         let receiver = Arc::new(Mutex::new(receiver));
+         let mut started = 0;
+-        for _ in 0..8 {
++        for _ in 0..16 {
+             let receiver = Arc::clone(&receiver);
+             if std::thread::Builder::new().name("cas-query".into()).spawn(move || loop {
+                 let job = receiver.lock().unwrap().recv();

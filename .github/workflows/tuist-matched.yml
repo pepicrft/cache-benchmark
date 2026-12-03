@@ -11,6 +11,10 @@ on:
         description: Profile one async restore and local floor after an untimed warm-up pair
         type: boolean
         default: false
+      worker_comparison:
+        description: Compare eight versus sixteen async workers after warm-up, with identical diagnostic counters
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -25,6 +29,8 @@ jobs:
     env:
       BENCH_SALT: '46847605688'
       BENCH_PROFILE_CPU: ${{ inputs.profile && 'true' || 'false' }}
+      BENCH_WORKER_COMPARISON: ${{ inputs.worker_comparison && 'true' || 'false' }}
+      BENCH_PROFILE_STACKS: ${{ inputs.worker_comparison && 'false' || 'true' }}
       TUIST_CAS_ACCOUNT: cache-benchmark
       TUIST_CAS_PROJECT: cache-benchmark
     steps:
@@ -47,6 +53,10 @@ jobs:
           persist-credentials: false
       - name: Prepare identical binaries and dependencies outside timing
         run: |
+          if [[ "$BENCH_PROFILE_CPU" = true && "$BENCH_WORKER_COMPARISON" = true ]]; then
+            echo 'Choose either the single profile or matched worker comparison, not both'
+            exit 1
+          fi
           echo "SOURCE=$GITHUB_WORKSPACE/src" >> "$GITHUB_ENV"
           echo "PACKAGES=$RUNNER_TEMP/benchmark-packages" >> "$GITHUB_ENV"
           echo "DERIVED_DATA=$RUNNER_TEMP/benchmark-dd" >> "$GITHUB_ENV"
@@ -63,7 +73,16 @@ jobs:
           unzip -q "$RUNNER_TEMP/tuist.zip" -d "$RUNNER_TEMP/tuist-cli"
           echo "$RUNNER_TEMP/tuist-cli" >> "$GITHUB_PATH"
           rustup toolchain install 1.94.1 --profile minimal
-          for arm in shipped async; do
+          arms=(shipped async)
+          if [[ "$BENCH_WORKER_COMPARISON" = true ]]; then
+            arms=(workers8 workers16)
+            git -C tuist-source apply "$GITHUB_WORKSPACE/harness/async-lookups.patch"
+            git -C tuist-source apply "$GITHUB_WORKSPACE/harness/async-profile.patch"
+          fi
+          for arm in "${arms[@]}"; do
+            if [[ "$arm" = workers16 ]]; then
+              git -C tuist-source apply "$GITHUB_WORKSPACE/harness/workers16.patch"
+            fi
             if [[ "$arm" = async ]]; then
               git -C tuist-source apply "$GITHUB_WORKSPACE/harness/async-lookups.patch"
               if [[ "$BENCH_PROFILE_CPU" = true ]]; then

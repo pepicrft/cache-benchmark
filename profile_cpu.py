@@ -32,6 +32,8 @@ try:
                     continue
                 pid, _, _, _, command = fields
                 name = Path(command).name
+                if os.environ.get('BENCH_PROFILE_STACKS') == 'false':
+                    continue  # Keep lightweight process CPU records without sample interference.
                 if name not in ('XCBBuildService', 'SWBBuildService', 'tuist-cas-proxy'):
                     continue
                 prior = active.get(pid)
