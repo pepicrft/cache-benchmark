@@ -1,0 +1,48 @@
+name: Tuist Runners remote versus local cache floor
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: Connected Tuist macOS runner profile with Xcode 27.2
+        type: string
+        default: tuist-macos
+      cli_version:
+        description: Published CLI version
+        type: string
+        default: 4.220.0-canary.69
+      cli_sha256:
+        description: SHA-256 of the published universal macOS archive
+        type: string
+        default: befaf19a4e3f337a3add828b430464b61f5a70ee553a157e1c17ac86786292bc
+permissions:
+  contents: read
+jobs:
+  seed:
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      runner_label: ${{ inputs.runner_label }}
+      phase: seed
+      baseline: false
+      measure_drain: true
+      cli_version: ${{ inputs.cli_version }}
+      cli_sha256: ${{ inputs.cli_sha256 }}
+  restore:
+    needs: seed
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        round: [1, 2]
+    uses: ./.github/workflows/tuist-job.yml
+    secrets:
+      TUIST_TOKEN: ${{ secrets.TUIST_TOKEN }}
+    with:
+      runner_label: ${{ inputs.runner_label }}
+      phase: tuist-runner-${{ matrix.round }}
+      baseline: false
+      measure_drain: true
+      profile_floor: true
+      cli_version: ${{ inputs.cli_version }}
+      cli_sha256: ${{ inputs.cli_sha256 }}

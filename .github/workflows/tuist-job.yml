@@ -5,6 +5,9 @@ on:
       phase:
         type: string
         required: true
+      runner_label:
+        type: string
+        default: xcode-27
       salt:
         type: string
         default: ''
@@ -39,7 +42,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 40
     env:
       BENCH_SALT: ${{ inputs.salt || github.run_id }}
@@ -138,6 +141,30 @@ jobs:
           echo "COMPILATION_CACHE_CAS_PATH = $RUNNER_TEMP/benchmark-cas" >> "$BENCH_OUT/cache.xcconfig"
           echo "XCODE_XCCONFIG_FILE=$BENCH_OUT/cache.xcconfig" >> "$GITHUB_ENV"
           python3 -c 'import json,os,pathlib,time; p=pathlib.Path(os.environ["BENCH_OUT"]); (p/"cache-setup.json").write_text(json.dumps({"seconds":time.time()-float((p/"cache-setup-start.txt").read_text())}))'
+      - name: Verify Tuist runner cache routing outside timing
+        if: startsWith(inputs.runner_label, 'tuist-')
+        run: |
+          python3 - <<'PY'
+          import json, os, plistlib
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          endpoint = os.environ.get('TUIST_CACHE_ENDPOINT', '')
+          assert endpoint, 'Runner did not provide a cache endpoint; cannot test colocated routing'
+          plist = Path.home() / 'Library/LaunchAgents/tuist.cas-proxy.plist'
+          with plist.open('rb') as stream:
+              proxy_environment = plistlib.load(stream).get('EnvironmentVariables', {})
+          assert proxy_environment.get('TUIST_CACHE_ENDPOINT') == endpoint, 'Proxy did not inherit runner cache routing'
+          destination = urlsplit(endpoint)
+          assert destination.hostname, 'Runner cache endpoint has no hostname'
+          record = {
+              'runner_environment': os.environ.get('RUNNER_ENVIRONMENT'),
+              'cache_endpoint_host': destination.hostname,
+              'cache_endpoint_scheme': destination.scheme,
+              'proxy_inherits_endpoint': True,
+          }
+          assert record['runner_environment'] == 'self-hosted', record
+          (Path(os.environ['BENCH_OUT']) / 'runner-cache-routing.json').write_text(json.dumps(record, indent=2))
+          PY
       - name: Apply isolated diagnostic intervention
         if: inputs.diagnostic != ''
         env:
